@@ -1,13 +1,10 @@
-FROM golang:1.26-alpine AS builder
-RUN apk add --no-cache gcc musl-dev
-WORKDIR /src
-COPY go.mod go.sum ./
-RUN go mod download
-COPY . .
-RUN CGO_ENABLED=0 go build -o /muninn .
-
-FROM alpine:3.21
-RUN apk add --no-cache ca-certificates tzdata
-COPY --from=builder /muninn /muninn
-EXPOSE 8080
-ENTRYPOINT ["/muninn"]
+FROM python:3.13-slim
+WORKDIR /app
+COPY reticulum/ ./reticulum/
+RUN pip install --no-cache-dir ./reticulum \
+    && useradd --uid 10001 --create-home rns \
+    && mkdir -p /data/rns && chown -R rns:rns /data
+USER rns
+VOLUME ["/data"]
+ENTRYPOINT ["muninn-rns", "--state", "/data"]
+CMD ["run"]

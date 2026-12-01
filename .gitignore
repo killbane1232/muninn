@@ -34,3 +34,16 @@ go.work.sum
 # Local mesh identity, shared secret and discovered addresses
 mesh.json
 mesh-state.json
+
+# Independent Reticulum runtime
+.venv/
+__pycache__/
+.pytest_cache/
+*.egg-info/
+reticulum/build/
+reticulum/dist/
+dist/
+var/
+.huginn-rns/
+.muninn-rns/
+network-report/
