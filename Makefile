@@ -1,10 +1,12 @@
-PYTHON ?= python3
-.PHONY: all install test build
+GO ?= go
+.PHONY: all test build library package check-release
 all: build
-install:
-	$(PYTHON) -m pip install -e './reticulum[test]'
-test:
-	$(PYTHON) -m pytest -q reticulum/tests
 build:
-	$(PYTHON) reticulum/scripts/check_release.py
-	$(PYTHON) -m build reticulum --outdir dist
+	mkdir -p dist
+	$(GO) build -trimpath -o dist/muninn-rns .
+test:
+	$(GO) test ./...
+check-release:
+	sh scripts/check-rns-release.sh
+package:
+	sh scripts/package-rns.sh

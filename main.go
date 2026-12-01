@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -65,12 +66,24 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	go func() {
-		log.Printf("muninn phonebook listening on %s", cfg.Addr)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("server: %v", err)
+	if os.Getenv("MUNINN_TRANSPORT") != "http" {
+		configPath := os.Getenv("MUNINN_RNS_CONFIG")
+		if configPath == "" {
+			configPath = "rns/config"
 		}
-	}()
+		address, err := srv.EnableRNS(configPath, filepath.Join(filepath.Dir(configPath), "muninn.identity"))
+		if err != nil {
+			log.Fatalf("RNS: %v", err)
+		}
+		log.Printf("Muninn native RNS listening on %s", address)
+	} else {
+		go func() {
+			log.Printf("muninn phonebook listening on %s", cfg.Addr)
+			if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				log.Fatalf("server: %v", err)
+			}
+		}()
+	}
 
 	<-ctx.Done()
 	log.Println("shutting down...")
