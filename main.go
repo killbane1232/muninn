@@ -66,7 +66,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	if os.Getenv("MUNINN_TRANSPORT") != "http" {
+	if os.Getenv("MUNINN_TRANSPORT") == "rns" {
 		configPath := os.Getenv("MUNINN_RNS_CONFIG")
 		if configPath == "" {
 			configPath = "rns/config"

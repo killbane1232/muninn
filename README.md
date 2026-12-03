@@ -1,7 +1,10 @@
-# Muninn RNS — Go fork
+# Muninn — HTTP/WebRTC и Reticulum
 
-Ветка `reticulum`, версия `0.2.0`. Нативный Go runtime и собственная доставка
-Huginn поверх Reticulum. Python-прототип заменён; он остаётся в истории Git.
+`main` сохраняет HTTP/WebRTC по умолчанию и добавляет нативный Go Reticulum.
+Для RNS задайте `MUNINN_TRANSPORT=rns`; существующие HTTP-развёртывания, mesh,
+PostgreSQL и обычный `docker compose up --build` сохраняют прежнее поведение.
+Python-прототип заменён; он остаётся в истории Git. Далее описан RNS-режим;
+HTTP-настройки: [README.webrtc.md](README.webrtc.md).
 
 ## Сборка и запуск
 
@@ -11,7 +14,7 @@ Huginn поверх Reticulum. Python-прототип заменён; он ос
 make build
 mkdir -p var/rns
 cp examples/rns/server.conf var/rns/config
-MUNINN_RNS_CONFIG=var/rns/config MUNINN_STORE_DSN=var/muninn.db ./dist/muninn-rns
+MUNINN_TRANSPORT=rns MUNINN_RNS_CONFIG=var/rns/config MUNINN_STORE_DSN=var/muninn.db ./dist/muninn-rns
 ```
 
 Процесс выводит постоянный адрес `rns://<32 hex>`. Передайте его клиентам.
@@ -22,13 +25,13 @@ TCP-порт примера — 4242; транспорт RNS можно наст
 
 По умолчанию используется SQLite. Существующие переменные
 `MUNINN_STORE_DRIVER=postgres` и `MUNINN_STORE_DSN` сохраняются.
-Для явно выбранного прежнего HTTP режима: `MUNINN_TRANSPORT=http`.
+HTTP — режим по умолчанию; его также можно явно выбрать через `MUNINN_TRANSPORT=http`.
 
 ```sh
-docker compose up --build
+docker compose -f docker-compose.rns.yml up --build
 ```
 
-Compose монтирует пример TCP config и постоянный volume `/data`.
+RNS Compose использует `Dockerfile.rns` и монтирует пример TCP config и постоянный volume `/data`.
 
 ## Архитектура
 
@@ -99,5 +102,5 @@ CI требует, чтобы commit тега принадлежал `origin/ret
 Внешние secrets не нужны: Actions использует `contents: write` для release и
 `packages: write` для GHCR. Сам этот checkout ничего не публикует.
 
-Старые инструкции: [README.webrtc.md](README.webrtc.md). Исходный workflow
-сохранён в `.github/legacy-workflows/` и не выполняется на этой ветке.
+Старые инструкции: [README.webrtc.md](README.webrtc.md). Стандартный workflow `.github/workflows/build.yml` работает на `main`;
+отдельный `.github/workflows/reticulum.yml` сохраняет RNS prerelease-канал.

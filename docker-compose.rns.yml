@@ -1,0 +1,14 @@
+services:
+  muninn:
+    build:
+      context: .
+      dockerfile: Dockerfile.rns
+    image: muninn-rns:local
+    ports:
+      - "4242:4242"
+    volumes:
+      - rns-state:/data
+      - ./examples/rns/server.conf:/data/rns/config:ro
+    restart: unless-stopped
+volumes:
+  rns-state:
