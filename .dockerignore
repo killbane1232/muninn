@@ -1,0 +1,6 @@
+.git
+dist
+var
+**/*.db*
+**/*.log
+rns

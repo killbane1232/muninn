@@ -1,0 +1,76 @@
+package api
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/killbane1232/muninn/internal/model"
+	"github.com/killbane1232/muninn/internal/store"
+)
+
+func TestRNSRegistrationBinding(t *testing.T) {
+	public, private, _ := ed25519.GenerateKey(rand.Reader)
+	peer := "0123456789abcdef0123456789abcdef"
+	s := &Server{store: store.NewMemory()}
+	sign := func(req model.RegisterRequest) model.RegisterRequest {
+		req.RNSBinding = ""
+		raw, _ := json.Marshal(req)
+		req.RNSBinding = base64.StdEncoding.EncodeToString(ed25519.Sign(private, append([]byte("huginn/rns-registration/v1\n"), raw...)))
+		return req
+	}
+	check := func(caller string, req model.RegisterRequest) error {
+		raw, _ := json.Marshal(req)
+		return s.authorizeRNS(caller, httptest.NewRequest("POST", "/api/v1/peers", nil), raw)
+	}
+	req := sign(model.RegisterRequest{ID: peer, Login: "alice", SignatureKey: base64.StdEncoding.EncodeToString(public), EncryptionKey: "encryption-key"})
+	if err := check(peer, req); err != nil {
+		t.Fatal(err)
+	}
+	if err := check("other-endpoint", req); err == nil {
+		t.Fatal("accepted wrong endpoint")
+	}
+	forged := req
+	forged.EncryptionKey = "attacker"
+	if err := check(peer, forged); err == nil {
+		t.Fatal("accepted modified registration")
+	}
+	if err := s.store.Upsert(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	public, private, _ = ed25519.GenerateKey(rand.Reader)
+	forged = req
+	forged.SignatureKey = base64.StdEncoding.EncodeToString(public)
+	if err := check(peer, sign(forged)); err == nil {
+		t.Fatal("replaced signing key")
+	}
+	fake := true
+	group := model.RegisterRequest{ID: "15b27a5c-ed6e-4587-80f7-5115405bfa6b", Login: "group", SignatureKey: base64.StdEncoding.EncodeToString(public), Fake: &fake}
+	if err := check(peer, sign(group)); err != nil {
+		t.Fatal(err)
+	}
+	group.ID = "fedcba9876543210fedcba9876543210"
+	if err := check(peer, sign(group)); err == nil {
+		t.Fatal("group occupied endpoint namespace")
+	}
+}
+
+func TestRNSMutationsRequireEndpointOwnership(t *testing.T) {
+	s := &Server{store: store.NewMemory()}
+	for _, method := range []string{"POST", "DELETE"} {
+		path := "/api/v1/peers/victim"
+		if method == "POST" {
+			path += "/heartbeat"
+		}
+		if err := s.authorizeRNS("attacker", httptest.NewRequest(method, path, nil), nil); err == nil {
+			t.Fatal("accepted mutation", path)
+		}
+	}
+	if err := s.authorizeRNS("attacker", httptest.NewRequest("POST", "/api/v1/peers/source/chunk-reports", nil), []byte(`{"reporter_id":"victim"}`)); err == nil {
+		t.Fatal("accepted forged reporter")
+	}
+}

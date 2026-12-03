@@ -34,3 +34,10 @@ go.work.sum
 # Local mesh identity, shared secret and discovered addresses
 mesh.json
 mesh-state.json
+
+# Reticulum Go state and build artifacts
+dist/
+var/
+/rns/
+*.db.rns/
+network-report/

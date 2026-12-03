@@ -10,9 +10,12 @@ import (
 	"github.com/killbane1232/muninn/internal/mesh"
 	"github.com/killbane1232/muninn/internal/store"
 	"github.com/killbane1232/muninn/internal/webrtc"
+
+	"github.com/killbane1232/muninn/internal/rnsnet"
 )
 
 type Server struct {
+	RNS *rnsnet.Network
 	*http.Server
 	RTC    *webrtc.Handler
 	Mesh   *mesh.Mesh
@@ -130,6 +133,9 @@ func (s *Server) startChunkCleaner(ctx context.Context, interval time.Duration) 
 
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.cancel()
+	if s.RNS != nil {
+		s.RNS.Close()
+	}
 	s.RTC.CloseAll()
 	if s.Mesh != nil {
 		s.Mesh.Close()

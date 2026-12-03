@@ -32,6 +32,7 @@ func (p Peer) Key() string {
 
 // RegisterRequest — тело запроса на регистрацию или обновление узла.
 type RegisterRequest struct {
+	RNSBinding    string   `json:"rns_binding,omitempty"`
 	MuninnServers []string `json:"muninn_servers,omitempty"`
 	ID            string   `json:"id"`
 	Login         string   `json:"login"`
