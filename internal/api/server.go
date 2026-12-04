@@ -22,6 +22,7 @@ type Server struct {
 	cancel context.CancelFunc
 	store  store.Store
 	cfg    Config
+	inbox  *inboxHub
 }
 
 type Config struct {
@@ -44,6 +45,8 @@ func DefaultConfig() Config {
 }
 
 func NewServer(cfg Config, st store.Store) (*Server, error) {
+	inbox := newInboxHub()
+	st = inboxStore{Store: st, hub: inbox}
 	rtc := webrtc.NewHandler(st)
 	mux := http.NewServeMux()
 	var network *mesh.Mesh
@@ -97,10 +100,12 @@ func NewServer(cfg Config, st store.Store) (*Server, error) {
 		Mesh:  network,
 		store: st,
 		cfg:   cfg,
+		inbox: inbox,
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	srv.cancel = cancel
+	mux.HandleFunc("POST /api/v1/inbox/watch", srv.watchInbox)
 	if network != nil {
 		network.Start(ctx)
 	}

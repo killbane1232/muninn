@@ -25,6 +25,7 @@ func (s *Server) EnableRNS(configPath, keyPath string) (string, error) {
 		return "", err
 	}
 	s.RNS = n
+	go s.inbox.run(n.Context(), func(peer string) { n.Notify(peer, []byte(inboxNotice)) })
 	return "rns://" + n.Address(), nil
 }
 
