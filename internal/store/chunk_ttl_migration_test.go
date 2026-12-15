@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -9,6 +10,69 @@ import (
 
 	"github.com/killbane1232/muninn/internal/model"
 )
+
+func TestUpgradeBeforeChunkTTLColumn(t *testing.T) {
+	for _, driver := range []string{driverSQLite, driverPostgres} {
+		t.Run(driver, func(t *testing.T) {
+			dsn := "file:" + filepath.Join(t.TempDir(), "muninn.db")
+			schema := migrations[0].SQLite
+			if driver == driverPostgres {
+				dsn = testPostgresDSN(t)
+				schema = migrations[0].Postgres
+			}
+			db, err := sql.Open(driverMap[driver], dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if _, err := db.Exec(schema); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(`INSERT INTO chunks (file_id, chunk_index, expected_hash)
+				VALUES ('legacy', 0, 'ab1234567890cdef')`); err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now().Unix()
+			if err := runMigrations(db, driverMap[driver]); err != nil {
+				t.Fatal(err)
+			}
+			var created, ttl int64
+			if err := db.QueryRow(`SELECT created_at, ttl FROM chunks WHERE file_id='legacy'`).Scan(&created, &ttl); err != nil {
+				t.Fatal(err)
+			}
+			if created < start || created > time.Now().Unix() || ttl != 31_536_000 {
+				t.Fatalf("pre-007 chunk got created_at=%d ttl=%d, want one year from migration", created, ttl)
+			}
+		})
+	}
+}
+
+func TestPostgresExistingTTLBeforeVersion007(t *testing.T) {
+	// PostgreSQL's 007 uses IF NOT EXISTS. A pre-existing positive lease
+	// can look just like its historical defaults, even when it has expired.
+	db, err := sql.Open("pgx", testPostgresDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(migrations[0].Postgres + `
+		ALTER TABLE chunks ADD COLUMN created_at BIGINT;
+		ALTER TABLE chunks ADD COLUMN ttl INTEGER;
+		INSERT INTO chunks (file_id, chunk_index, expected_hash, created_at, ttl)
+		VALUES ('existing', 0, 'ab1234567890cdef', 0, 3600);`); err != nil {
+		t.Fatal(err)
+	}
+	if err := runMigrations(db, "pgx"); err != nil {
+		t.Fatal(err)
+	}
+	var created, ttl int64
+	if err := db.QueryRow(`SELECT created_at, ttl FROM chunks WHERE file_id='existing'`).Scan(&created, &ttl); err != nil {
+		t.Fatal(err)
+	}
+	if created != 0 || ttl != 3600 {
+		t.Fatalf("changed existing positive TTL: created_at=%d ttl=%d", created, ttl)
+	}
+}
 
 func TestChunkTTLMigration(t *testing.T) {
 	for _, driver := range []string{driverSQLite, driverPostgres} {

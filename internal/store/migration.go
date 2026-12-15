@@ -162,6 +162,24 @@ func runMigrations(db *sql.DB, driver string) error {
 		if err != nil {
 			return fmt.Errorf("begin migration %s: %w", m.ID, err)
 		}
+		if m.ID == "007" {
+			// A newly added ttl defaults to 3600 at the Unix epoch. Mark
+			// those rows as unbounded in the same transaction so 012 can
+			// give them a full year, even after an interrupted upgrade.
+			// Only the PostgreSQL script permits a pre-existing TTL column.
+			var hasTTL bool
+			if driver == "pgx" {
+				err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM pg_attribute
+					WHERE attrelid = 'chunks'::regclass AND attname = 'ttl' AND NOT attisdropped)`).Scan(&hasTTL)
+				if err != nil {
+					_ = tx.Rollback()
+					return fmt.Errorf("inspect chunks before migration 007: %w", err)
+				}
+			}
+			if !hasTTL {
+				sql += "\nUPDATE chunks SET ttl = 0;"
+			}
+		}
 		if _, err := tx.Exec(sql); err != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("migration %s: %w", m.ID, err)
