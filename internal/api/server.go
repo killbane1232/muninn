@@ -52,6 +52,8 @@ func (s *Server) routes() http.Handler {
 	pb := &handler.Phonebook{Store: inboxStore{Store: s.store, hub: s.inbox}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", pb.Health)
+	mux.HandleFunc("GET /ready", pb.Health)
+	mux.HandleFunc("GET /live", pb.Live)
 	mux.HandleFunc("GET /api/v1/peers", pb.List)
 	mux.HandleFunc("POST /api/v1/peers", pb.Register)
 	mux.HandleFunc("GET /api/v1/peers/{id}", pb.Get)

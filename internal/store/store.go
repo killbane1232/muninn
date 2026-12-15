@@ -55,6 +55,7 @@ func peerFlagExponent(flag model.PeerFlag) int {
 
 // Store — хранилище телефонной книги.
 type Store interface {
+	Ready(ctx context.Context) error
 	Upsert(ctx context.Context, req model.RegisterRequest) error
 	Get(ctx context.Context, id string) (model.Peer, error)
 	GetByKey(ctx context.Context, login string, signature string) ([]model.Peer, error)

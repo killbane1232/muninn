@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -149,7 +150,11 @@ func (s *Server) watchInboxAuthenticated(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if _, err := s.store.Heartbeat(r.Context(), r.RemoteAddr, 120); err != nil {
-		http.Error(w, "registration required", http.StatusPreconditionRequired)
+		if errors.Is(err, store.ErrNotFound) {
+			http.Error(w, "registration required", http.StatusPreconditionRequired)
+		} else {
+			http.Error(w, "directory unavailable", http.StatusServiceUnavailable)
+		}
 		return
 	}
 	var keys map[string]bool

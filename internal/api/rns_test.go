@@ -13,6 +13,12 @@ import (
 	"github.com/killbane1232/muninn/internal/store"
 )
 
+type unavailablePeerStore struct{ store.Store }
+
+func (unavailablePeerStore) Get(context.Context, string) (model.Peer, error) {
+	return model.Peer{}, context.DeadlineExceeded
+}
+
 func TestRNSRegistrationBinding(t *testing.T) {
 	public, private, _ := ed25519.GenerateKey(rand.Reader)
 	peer := "0123456789abcdef0123456789abcdef"
@@ -56,6 +62,10 @@ func TestRNSRegistrationBinding(t *testing.T) {
 	group.ID = "fedcba9876543210fedcba9876543210"
 	if err := check(peer, sign(group)); err == nil {
 		t.Fatal("group occupied endpoint namespace")
+	}
+	s.store = unavailablePeerStore{}
+	if err := check(peer, req); err == nil {
+		t.Fatal("failed directory lookup was treated as a new peer")
 	}
 }
 

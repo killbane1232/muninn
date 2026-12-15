@@ -4,11 +4,13 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 
 	"github.com/killbane1232/muninn/internal/model"
+	"github.com/killbane1232/muninn/internal/store"
 )
 
 func (s *Server) authorizeRNS(peer string, r *http.Request, body []byte) error {
@@ -46,7 +48,11 @@ func (s *Server) authorizeRNS(peer string, r *http.Request, body []byte) error {
 		if !ed25519.Verify(key, append([]byte("huginn/rns-registration/v1\n"), payload...), sig) {
 			return fmt.Errorf("invalid account-to-RNS binding")
 		}
-		if old, err := s.store.Get(r.Context(), req.ID); err == nil && old.SignatureKey != "" && old.SignatureKey != req.SignatureKey {
+		old, err := s.store.Get(r.Context(), req.ID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("registration lookup unavailable")
+		}
+		if err == nil && old.SignatureKey != "" && old.SignatureKey != req.SignatureKey {
 			return fmt.Errorf("registered signing key cannot be replaced")
 		}
 	}

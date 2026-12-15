@@ -2,14 +2,18 @@ package handler
 
 import (
 	"cmp"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/killbane1232/muninn/internal/model"
 	"github.com/killbane1232/muninn/internal/rnsnet"
@@ -130,12 +134,32 @@ func (h *Phonebook) Heartbeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var body struct {
-		TTLSeconds int `json:"ttl_seconds,omitempty"`
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<20))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid heartbeat body")
+		return
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
-
-	peer, err := h.Store.Heartbeat(r.Context(), id, body.TTLSeconds)
+	// Legacy clients may send no body. A supplied payload must be exactly
+	// one JSON object. Preserve the existing TTL for {} and ttl_seconds=0.
+	var ttl int
+	if len(raw) != 0 {
+		var body *struct {
+			TTLSeconds json.RawMessage `json:"ttl_seconds"`
+		}
+		if err := json.Unmarshal(raw, &body); err != nil || body == nil {
+			writeError(w, http.StatusBadRequest, "heartbeat requires a JSON object")
+			return
+		}
+		if body.TTLSeconds != nil {
+			var seconds *int32
+			if err := json.Unmarshal(body.TTLSeconds, &seconds); err != nil || seconds == nil || *seconds < 0 {
+				writeError(w, http.StatusBadRequest, "ttl_seconds must be an integer from 0 to 2147483647")
+				return
+			}
+			ttl = int(*seconds)
+		}
+	}
+	peer, err := h.Store.Heartbeat(r.Context(), id, ttl)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -242,16 +266,25 @@ func (h *Phonebook) ConfirmChunkBatch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Phonebook) GetChunksByRecipient(w http.ResponseWriter, r *http.Request) {
-	recipientID := r.URL.Query().Get("recipient_id")
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid recipient_id or date_from query encoding")
+		return
+	}
+	recipientID := query.Get("recipient_id")
 	if recipientID == "" {
 		writeError(w, http.StatusBadRequest, "recipient_id required")
 		return
 	}
 
 	dateFrom := int64(0)
-	if df := r.URL.Query().Get("date_from"); df != "" {
-		if parsed, err := strconv.ParseInt(df, 10, 64); err == nil {
-			dateFrom = parsed
+	if values, ok := query["date_from"]; ok {
+		// Huginn overlaps each poll by one second, including its initial
+		// poll from the zero cursor. Keep -1 valid for those clients.
+		dateFrom, err = strconv.ParseInt(values[0], 10, 64)
+		if len(values) != 1 || err != nil || dateFrom < -1 {
+			writeError(w, http.StatusBadRequest, "date_from must be a single Unix timestamp in seconds or -1")
+			return
 		}
 	}
 
@@ -361,7 +394,20 @@ func (h *Phonebook) GetBestThickPeers(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, peers)
 }
 
-func (h *Phonebook) Health(w http.ResponseWriter, _ *http.Request) {
+const readinessTimeout = 500 * time.Millisecond
+
+// Health remains the readiness probe for clients that select a Muninn server.
+func (h *Phonebook) Health(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), readinessTimeout)
+	defer cancel()
+	if h.Store.Ready(ctx) != nil || ctx.Err() != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
+		return
+	}
+	h.Live(w, r)
+}
+
+func (h *Phonebook) Live(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
