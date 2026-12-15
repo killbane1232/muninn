@@ -114,30 +114,29 @@ func schemaVersionTable(driver string) string {
 
 func runMigrations(db *sql.DB, driver string) error {
 	ddl := schemaVersionTable(driver)
-	
+
 	if ddl == "" {
 		return fmt.Errorf("unsupported driver for migration: %s", driver)
 	}
 
+	if _, err := db.Exec(ddl); err != nil {
+		return fmt.Errorf("create schema_version: %w", err)
+	}
 	rows, err := db.Query(`SELECT id FROM schema_version`)
 	if err != nil {
-		if _, err2 := db.Exec(ddl); err2 != nil {
-			return fmt.Errorf("create schema_version: %w", err2)
-		}
+		return fmt.Errorf("load schema_version: %w", err)
 	}
-
+	defer rows.Close()
 	applied := make(map[string]bool)
-	if rows == nil || err != nil {
-		rows, err = db.Query(`SELECT id FROM schema_version`)
-	}
-	if err == nil {
-		defer rows.Close()
-		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err == nil {
-				applied[id] = true
-			}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return fmt.Errorf("read schema_version: %w", err)
 		}
+		applied[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("read schema_version: %w", err)
 	}
 
 	for _, m := range migrations {
@@ -159,17 +158,26 @@ func runMigrations(db *sql.DB, driver string) error {
 
 		log.Printf("Migration %s: %s", m.ID, m.Description)
 
-		if _, err := db.Exec(sql); err != nil {
+		tx, err := db.Begin()
+		if err != nil {
+			return fmt.Errorf("begin migration %s: %w", m.ID, err)
+		}
+		if _, err := tx.Exec(sql); err != nil {
+			_ = tx.Rollback()
 			return fmt.Errorf("migration %s: %w", m.ID, err)
 		}
 
 		cs := checksum(m)
 		now := time.Now().Unix()
-		if _, err := db.Exec(
+		if _, err := tx.Exec(
 			`INSERT INTO schema_version (id, author, description, applied_at, checksum) VALUES ($1, $2, $3, $4, $5)`,
 			m.ID, m.Author, m.Description, now, cs,
 		); err != nil {
+			_ = tx.Rollback()
 			return fmt.Errorf("record migration %s: %w", m.ID, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit migration %s: %w", m.ID, err)
 		}
 	}
 
