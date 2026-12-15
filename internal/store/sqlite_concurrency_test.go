@@ -74,7 +74,7 @@ func TestSQLiteChunkWriteAllowsPeerLookupsAndQueuesOtherWriters(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Lookups use additional connections while an outer rows iterator is live.
+	// Readers on another connection can still see the committed directory.
 	if _, err := st.Get(ctx, peer.ID); err != nil {
 		t.Fatal(err)
 	}

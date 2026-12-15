@@ -31,10 +31,9 @@ type dbStore struct {
 	driver string
 }
 
-// Configure each modernc.org/sqlite connection, including connections opened
-// later for nested peer lookups. A deferred read-to-write transaction can
-// fail with SQLITE_BUSY_SNAPSHOT even with a busy timeout, so take the writer
-// reservation at BeginTx. Leave explicit operator settings intact.
+// Configure each modernc.org/sqlite connection in the pool. A deferred
+// read-to-write transaction can fail with SQLITE_BUSY_SNAPSHOT even with
+// a busy timeout, so reserve the writer at BeginTx. Leave explicit settings intact.
 func sqliteDSN(dsn string) (string, error) {
 	path, query, _ := strings.Cut(dsn, "?")
 	values, err := url.ParseQuery(query)
@@ -94,6 +93,14 @@ func NewDB(driver, dsn string) (*dbStore, error) {
 	}
 
 	return &dbStore{db: db, driver: driver}, nil
+}
+
+func (s *dbStore) Ready(ctx context.Context) error {
+	// A ping alone succeeds against a read-only database. Check the directory
+	// write path and access to chunk metadata without changing any record.
+	_, err := s.db.ExecContext(ctx, `UPDATE peers SET last_seen = last_seen
+		WHERE 1 = 0 AND EXISTS (SELECT 1 FROM chunks)`)
+	return err
 }
 
 func (s *dbStore) SetChunkHash(ctx context.Context, fileID string, chunkIndex int, req model.RegisterChunkRequest) error {
