@@ -12,6 +12,7 @@ import (
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/killbane1232/muninn/internal/api"
+	"github.com/killbane1232/muninn/internal/rnsnet"
 	"github.com/killbane1232/muninn/internal/store"
 	_ "modernc.org/sqlite"
 )
@@ -29,10 +30,6 @@ func run(ctx context.Context) error {
 	if v := strings.TrimSpace(os.Getenv("MUNINN_TRANSPORT")); v != "" && !strings.EqualFold(v, "rns") {
 		return fmt.Errorf("MUNINN_TRANSPORT must be rns or unset")
 	}
-	configPath := os.Getenv("MUNINN_RNS_CONFIG")
-	if configPath == "" {
-		configPath = "rns/config"
-	}
 	interval := time.Hour
 	if v := os.Getenv("MUNINN_PURGE_INTERVAL"); v != "" {
 		d, err := time.ParseDuration(v)
@@ -40,6 +37,16 @@ func run(ctx context.Context) error {
 			return fmt.Errorf("MUNINN_PURGE_INTERVAL must be a non-negative duration")
 		}
 		interval = d
+	}
+
+	configPath, explicit := os.LookupEnv("MUNINN_RNS_CONFIG")
+	if !explicit {
+		configPath = "rns/config"
+		if err := rnsnet.InitDefaultConfig(configPath); err != nil {
+			return err
+		}
+	} else if err := rnsnet.ValidateConfig(configPath); err != nil {
+		return fmt.Errorf("MUNINN_RNS_CONFIG: %w", err)
 	}
 
 	var st store.Store
