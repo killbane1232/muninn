@@ -137,6 +137,12 @@ func (s *dbStore) Get(ctx context.Context, id string) (model.Peer, error) {
 }
 
 func (s *dbStore) getPeerByID(ctx context.Context, id string) (model.Peer, error) {
+	return s.queryPeerByID(ctx, s.db, id)
+}
+
+func (s *dbStore) queryPeerByID(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, id string) (model.Peer, error) {
 	if id == "" {
 		return model.Peer{}, ErrInvalidPeer
 	}
@@ -146,7 +152,7 @@ func (s *dbStore) getPeerByID(ctx context.Context, id string) (model.Peer, error
 	var qValid, qInvalid int
 	var peerFlag string
 
-	err := s.db.QueryRowContext(ctx,
+	err := db.QueryRowContext(ctx,
 		SELECT+` WHERE id = $1`, id,
 	).Scan(
 		&peer.ID, &peer.Login, &peer.EncryptionKey,

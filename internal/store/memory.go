@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,30 +15,19 @@ const defaultTTL = 300
 
 // MemoryStore — потокобезопасное in-memory хранилище.
 type MemoryStore struct {
-	mu     sync.RWMutex
-	peers  map[string]model.Peer
-	logins map[string][]string
-	chunks []chunkRecordEntry
-}
-
-type chunkRecordEntry struct {
-	key         string
-	Hash        string
-	SenderID    string
-	RecipientID string
-	PeerID      string
-	Persist     bool
-	Confirmed   bool
-	Readed      bool
-	CreatedAt   int64
-	UpdatedAt   int64
-	TTL         int
+	mu      sync.RWMutex
+	peers   map[string]model.Peer
+	logins  map[string][]string
+	chunks  map[placement]*model.ChunkRecord
+	reports map[reportKey]struct{}
 }
 
 func NewMemory() *MemoryStore {
 	return &MemoryStore{
-		peers:  make(map[string]model.Peer),
-		logins: make(map[string][]string),
+		peers:   make(map[string]model.Peer),
+		logins:  make(map[string][]string),
+		chunks:  make(map[placement]*model.ChunkRecord),
+		reports: make(map[reportKey]struct{}),
 	}
 }
 
@@ -231,104 +219,88 @@ func copyStrings(in []string) []string {
 }
 
 func (s *MemoryStore) SetChunkHash(ctx context.Context, fileID string, chunkIndex int, req model.RegisterChunkRequest) error {
-	fileID = strings.TrimSpace(fileID)
-	senderKey := strings.TrimSpace(req.SenderID)
-	recipientKey := strings.TrimSpace(req.RecipientID)
-	peerID := strings.TrimSpace(req.PeerID)
-	hash := normalizeHash(req.Hash)
-	if fileID == "" || senderKey == "" || recipientKey == "" || peerID == "" || hash == "" || !validHashFormat(hash) || chunkIndex < 0 || strings.TrimSpace(req.Signature) == "" {
-		return ErrInvalidChunk
-	}
+	return s.SetChunkHashes(ctx, fileID, singleChunk(chunkIndex, req))
+}
 
-	sender, err := signingUser(ctx, s, senderKey)
+func (s *MemoryStore) SetChunkHashes(ctx context.Context, fileID string, entries []model.RegisterChunkBatchEntry) error {
+	batch, err := prepareChunks(ctx, s, fileID, entries)
 	if err != nil {
 		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	msg := sign.ExpectedPayload(fileID, chunkIndex, hash)
-	if err := verifyPeerSignature(sender, req.Signature, msg); err != nil {
+	now := time.Now().Unix()
+	for _, e := range batch {
+		if e.renewOnly {
+			old := s.chunks[placementOf(e.ChunkRecord)]
+			if old == nil || !old.Persist || !liveChunk(old, now) {
+				return ErrNotFound
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-
-	chunkKey := chunkKey(fileID, chunkIndex)
-	chunkTTL := req.TTL
-	if chunkTTL <= 0 {
-		chunkTTL = defaultChunkTTL
+	for _, e := range batch {
+		key := placementOf(e.ChunkRecord)
+		old := s.chunks[key]
+		if old != nil {
+			extend := e.holder && e.Persist && old.Persist && old.TTL > 0 && e.TTL != old.TTL &&
+				(e.TTL == 0 || now+int64(e.TTL) > old.CreatedAt+int64(old.TTL))
+			if liveChunk(old, now) && !extend {
+				continue
+			}
+			e.Confirmed, e.Readed = old.Confirmed, old.Readed
+		}
+		e.CreatedAt, e.UpdatedAt = now, now
+		s.chunks[key] = &e.ChunkRecord
 	}
-	now := time.Now().Unix()
-	s.chunks = append(s.chunks, chunkRecordEntry{
-		key:         chunkKey,
-		Hash:        hash,
-		SenderID:    senderKey,
-		RecipientID: recipientKey,
-		PeerID:      peerID,
-		Persist:     req.Persist,
-		Confirmed:   false,
-		CreatedAt:   now,
-		UpdatedAt:   now,
-		TTL:         chunkTTL,
-	})
 	return nil
 }
 
 func (s *MemoryStore) ReportChunk(ctx context.Context, sourcePeerID string, req model.ChunkReportRequest) (model.ChunkReportResult, error) {
-	sourcePeerID = strings.TrimSpace(sourcePeerID)
-	reporterID := strings.TrimSpace(req.ReporterID)
-	fileID := strings.TrimSpace(req.FileID)
-	reported := normalizeHash(req.Hash)
-
-	if sourcePeerID == "" || reporterID == "" || fileID == "" || reported == "" || !validHashFormat(reported) || req.ChunkIndex < 0 ||
-		strings.TrimSpace(req.Signature) == "" {
-		return model.ChunkReportResult{}, ErrInvalidChunk
-	}
-
-	key := chunkKey(fileID, req.ChunkIndex)
-
-	reporter, err := s.Get(ctx, reporterID)
+	k, err := verifyReport(ctx, s, sourcePeerID, req)
 	if err != nil {
 		return model.ChunkReportResult{}, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	msg := sign.ReportedPayload(fileID, req.ChunkIndex, reported, sourcePeerID)
-	if err := verifyPeerSignature(reporter, req.Signature, msg); err != nil {
-		return model.ChunkReportResult{}, err
-	}
-
+	now := time.Now()
 	var expected string
 	for _, entry := range s.chunks {
-		if entry.key == key {
-			expected = entry.Hash
-			break
+		if entry.FileID == k.fileID && entry.ChunkIndex == k.index && entry.PeerID == k.reporter && liveChunk(entry, now.Unix()) {
+			if entry.Hash == k.hash {
+				expected = k.hash
+				break
+			}
+			if expected == "" || entry.Hash < expected {
+				expected = entry.Hash
+			}
 		}
 	}
 	if expected == "" {
 		return model.ChunkReportResult{}, ErrChunkNotFound
 	}
-
-	peer, ok := s.peers[sourcePeerID]
-	if !ok {
+	peer, ok := s.peers[k.source]
+	if !ok || s.isExpired(peer, now) {
 		return model.ChunkReportResult{}, ErrNotFound
 	}
-
-	valid := reported == expected
-	delta := QualityPointsInvalid
-	if valid {
-		delta = QualityPointsValid
-		peer.Quality.ValidReports++
-	} else {
-		peer.Quality.InvalidReports++
+	valid := k.hash == expected
+	delta := 0
+	if _, seen := s.reports[k]; !seen {
+		if valid {
+			delta = QualityPointsValid
+			peer.Quality.ValidReports++
+		} else {
+			delta = QualityPointsInvalid
+			peer.Quality.InvalidReports++
+		}
+		peer.QualityScore += delta
+		s.peers[k.source] = peer
+		s.reports[k] = struct{}{}
 	}
-	peer.QualityScore += delta
-	s.peers[sourcePeerID] = peer
-
 	return model.ChunkReportResult{
-		Valid:        valid,
-		ExpectedHash: expected,
-		ReportedHash: reported,
-		Delta:        delta,
-		Peer:         peer,
+		Valid: valid, ExpectedHash: expected, ReportedHash: k.hash, Delta: delta, Peer: peer,
 	}, nil
 }
 
@@ -342,8 +314,6 @@ func (s *MemoryStore) ConfirmChunk(ctx context.Context, req model.ConfirmChunkRe
 		return model.ConfirmChunkResult{}, ErrInvalidChunk
 	}
 
-	key := chunkKey(fileID, req.ChunkIndex)
-
 	recipient, err := signingUser(ctx, s, recipientKey)
 	if err != nil {
 		return model.ConfirmChunkResult{}, err
@@ -355,11 +325,17 @@ func (s *MemoryStore) ConfirmChunk(ctx context.Context, req model.ConfirmChunkRe
 		return model.ConfirmChunkResult{}, err
 	}
 
-	var entry *chunkRecordEntry
-	for i := range s.chunks {
-		if s.chunks[i].key == key && s.chunks[i].RecipientID == recipientKey {
-			entry = &s.chunks[i]
-			break
+	now := time.Now().Unix()
+	var entry *model.ChunkRecord
+	for _, r := range s.chunks {
+		if r.FileID == fileID && r.ChunkIndex == req.ChunkIndex && r.RecipientID == recipientKey && liveChunk(r, now) {
+			if r.Hash == confirmed {
+				entry = r
+				break
+			}
+			if entry == nil || r.Hash < entry.Hash {
+				entry = r
+			}
 		}
 	}
 	if entry == nil {
@@ -371,25 +347,23 @@ func (s *MemoryStore) ConfirmChunk(ctx context.Context, req model.ConfirmChunkRe
 		return model.ConfirmChunkResult{}, ErrNotFound
 	}
 
-	alreadyConfirmed := entry.Confirmed
 	valid := confirmed == entry.Hash
 	delta := QualityPointsInvalid
 	if valid {
-		delta = QualityPointsValid
-		if !alreadyConfirmed {
-			senderPeer.Quality.ValidReports++
-		}
-		for i := range s.chunks {
-			if s.chunks[i].key == key && s.chunks[i].RecipientID == recipientKey && !s.chunks[i].Confirmed {
-				s.chunks[i].Confirmed = true
-				s.chunks[i].UpdatedAt = time.Now().Unix()
+		delta = 0
+		for _, r := range s.chunks {
+			if r.FileID == fileID && r.ChunkIndex == req.ChunkIndex && r.RecipientID == recipientKey &&
+				r.Hash == confirmed && !r.Confirmed && liveChunk(r, now) {
+				r.Confirmed = true
+				r.UpdatedAt = now
+				delta = QualityPointsValid
 			}
+		}
+		if delta != 0 {
+			senderPeer.Quality.ValidReports++
 		}
 	} else {
 		senderPeer.Quality.InvalidReports++
-	}
-	if alreadyConfirmed && valid {
-		delta = 0
 	}
 	if delta != 0 {
 		senderPeer.QualityScore += delta
@@ -427,14 +401,11 @@ func (s *MemoryStore) ReadChunk(ctx context.Context, req model.ReadChunkRequest)
 
 	marked := false
 	now := time.Now().Unix()
-	for i := range s.chunks {
-		if s.chunks[i].RecipientID == recipientKey {
-			fid, _ := parseChunkKey(s.chunks[i].key)
-			if fid == fileID {
-				s.chunks[i].Readed = true
-				s.chunks[i].UpdatedAt = now
-				marked = true
-			}
+	for _, r := range s.chunks {
+		if r.RecipientID == recipientKey && r.FileID == fileID && liveChunk(r, now) {
+			r.Readed = true
+			r.UpdatedAt = now
+			marked = true
 		}
 	}
 
@@ -454,29 +425,12 @@ func (s *MemoryStore) GetChunksByRecipient(_ context.Context, recipientID string
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	var records []model.ChunkRecord
+	now := time.Now().Unix()
+	records := []model.ChunkRecord{}
 	for _, entry := range s.chunks {
-		if entry.RecipientID != recipientID || entry.UpdatedAt < dateFrom {
-			continue
+		if entry.RecipientID == recipientID && entry.UpdatedAt >= dateFrom && liveChunk(entry, now) {
+			records = append(records, *entry)
 		}
-		fileID, idx := parseChunkKey(entry.key)
-		records = append(records, model.ChunkRecord{
-			FileID:      fileID,
-			ChunkIndex:  idx,
-			SenderID:    entry.SenderID,
-			RecipientID: entry.RecipientID,
-			Hash:        entry.Hash,
-			PeerID:      entry.PeerID,
-			Persist:     entry.Persist,
-			Confirmed:   entry.Confirmed,
-			Readed:      entry.Readed,
-			CreatedAt:   entry.CreatedAt,
-			UpdatedAt:   entry.UpdatedAt,
-			TTL:         entry.TTL,
-		})
-	}
-	if records == nil {
-		records = []model.ChunkRecord{}
 	}
 	return records, nil
 }
@@ -489,41 +443,14 @@ func (s *MemoryStore) GetChunksByFileID(_ context.Context, fileID string) ([]mod
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-
-	var records []model.ChunkRecord
+	now := time.Now().Unix()
+	records := []model.ChunkRecord{}
 	for _, entry := range s.chunks {
-		fid, idx := parseChunkKey(entry.key)
-		if fid != fileID {
-			continue
+		if entry.FileID == fileID && liveChunk(entry, now) {
+			records = append(records, *entry)
 		}
-		records = append(records, model.ChunkRecord{
-			FileID:      fileID,
-			ChunkIndex:  idx,
-			SenderID:    entry.SenderID,
-			RecipientID: entry.RecipientID,
-			Hash:        entry.Hash,
-			PeerID:      entry.PeerID,
-			Persist:     entry.Persist,
-			Confirmed:   entry.Confirmed,
-			Readed:      entry.Readed,
-			CreatedAt:   entry.CreatedAt,
-			UpdatedAt:   entry.UpdatedAt,
-			TTL:         entry.TTL,
-		})
-	}
-	if records == nil {
-		records = []model.ChunkRecord{}
 	}
 	return records, nil
-}
-
-func parseChunkKey(key string) (string, int) {
-	parts := strings.SplitN(key, "#", 2)
-	if len(parts) != 2 {
-		return "", -1
-	}
-	idx, _ := strconv.Atoi(parts[1])
-	return parts[0], idx
 }
 
 func (s *MemoryStore) GetBestThickPeers(_ context.Context, n int) ([]model.Peer, error) {
@@ -556,20 +483,29 @@ func (s *MemoryStore) GetBestThickPeers(_ context.Context, n int) ([]model.Peer,
 }
 
 func (s *MemoryStore) DeleteExpiredChunks(_ context.Context) (int64, error) {
-	now := time.Now().Unix()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	kept := s.chunks[:0]
+	now := time.Now().Unix()
 	var deleted int64
-	for _, entry := range s.chunks {
-		if !entry.Persist && entry.CreatedAt+int64(entry.TTL) < now {
-			deleted++
-			continue
-		}
-		kept = append(kept, entry)
+	type location struct {
+		fileID string
+		index  int
+		peer   string
 	}
-	s.chunks = kept
+	kept := make(map[location]bool)
+	for key, entry := range s.chunks {
+		if !liveChunk(entry, now) {
+			deleted++
+			delete(s.chunks, key)
+		} else if len(s.reports) > 0 {
+			kept[location{entry.FileID, entry.ChunkIndex, entry.PeerID}] = true
+		}
+	}
+	for k := range s.reports {
+		if !kept[location{k.fileID, k.index, k.reporter}] {
+			delete(s.reports, k)
+		}
+	}
 	return deleted, nil
 }
 

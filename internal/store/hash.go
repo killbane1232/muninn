@@ -1,9 +1,6 @@
 package store
 
-import (
-	"strconv"
-	"strings"
-)
+import "strings"
 
 func normalizeHash(h string) string {
 	return strings.ToLower(strings.TrimSpace(h))
@@ -19,8 +16,4 @@ func validHashFormat(h string) bool {
 		}
 	}
 	return true
-}
-
-func chunkKey(fileID string, index int) string {
-	return fileID + "#" + strconv.Itoa(index)
 }

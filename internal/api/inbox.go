@@ -79,7 +79,23 @@ func (s inboxStore) SetChunkHash(ctx context.Context, file string, index int, re
 	if err := s.Store.SetChunkHash(ctx, file, index, req); err != nil {
 		return err
 	}
-	s.hub.changed(req.RecipientID)
+	if recipient := strings.TrimSpace(req.RecipientID); recipient != "" {
+		s.hub.changed(recipient)
+	}
+	return nil
+}
+
+func (s inboxStore) SetChunkHashes(ctx context.Context, file string, entries []model.RegisterChunkBatchEntry) error {
+	if err := s.Store.SetChunkHashes(ctx, file, entries); err != nil {
+		return err
+	}
+	changed := make(map[string]bool)
+	for _, e := range entries {
+		if recipient := strings.TrimSpace(e.RecipientID); recipient != "" && !changed[recipient] {
+			s.hub.changed(recipient)
+			changed[recipient] = true
+		}
+	}
 	return nil
 }
 

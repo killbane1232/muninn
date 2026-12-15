@@ -62,6 +62,7 @@ type Store interface {
 	List(ctx context.Context) ([]model.Peer, error)
 	Heartbeat(ctx context.Context, id string, ttlSeconds int) (model.Peer, error)
 	SetChunkHash(ctx context.Context, fileID string, chunkIndex int, req model.RegisterChunkRequest) error
+	SetChunkHashes(ctx context.Context, fileID string, entries []model.RegisterChunkBatchEntry) error
 	GetBestPeers(ctx context.Context, n int) ([]model.Peer, error)
 	ReportChunk(ctx context.Context, sourcePeerID string, req model.ChunkReportRequest) (model.ChunkReportResult, error)
 	ConfirmChunk(ctx context.Context, req model.ConfirmChunkRequest) (model.ConfirmChunkResult, error)

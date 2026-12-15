@@ -157,7 +157,8 @@ func (h *Phonebook) RegisterChunk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.Store.SetChunkHash(r.Context(), fileID, index, req); err != nil {
+	ctx := store.WithChunkRegistrant(r.Context(), rnsnet.AuthenticatedPeer(r))
+	if err := h.Store.SetChunkHash(ctx, fileID, index, req); err != nil {
 		writeStoreError(w, err)
 		return
 	}
@@ -173,20 +174,10 @@ func (h *Phonebook) RegisterChunkBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	for _, entry := range req.Chunks {
-		chunkReq := model.RegisterChunkRequest{
-			SenderID:    entry.SenderID,
-			RecipientID: entry.RecipientID,
-			Hash:        entry.Hash,
-			Signature:   entry.Signature,
-			PeerID:      entry.PeerID,
-			Persist:     entry.Persist,
-			TTL:         entry.TTL,
-		}
-		if err := h.Store.SetChunkHash(r.Context(), fileID, entry.ChunkIndex, chunkReq); err != nil {
-			writeStoreError(w, err)
-			return
-		}
+	ctx := store.WithChunkRegistrant(r.Context(), rnsnet.AuthenticatedPeer(r))
+	if err := h.Store.SetChunkHashes(ctx, fileID, req.Chunks); err != nil {
+		writeStoreError(w, err)
+		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -307,7 +298,8 @@ func writeChunkRecords(w http.ResponseWriter, r *http.Request, chunks []model.Ch
 	// pages so the caller can retry instead of skipping a recipient's data.
 	slices.SortFunc(chunks, func(a, b model.ChunkRecord) int {
 		return cmp.Or(cmp.Compare(a.FileID, b.FileID), cmp.Compare(a.ChunkIndex, b.ChunkIndex),
-			cmp.Compare(a.PeerID, b.PeerID), cmp.Compare(a.CreatedAt, b.CreatedAt), cmp.Compare(a.Hash, b.Hash))
+			cmp.Compare(a.PeerID, b.PeerID), cmp.Compare(a.CreatedAt, b.CreatedAt), cmp.Compare(a.Hash, b.Hash),
+			cmp.Compare(a.SenderID, b.SenderID), cmp.Compare(a.RecipientID, b.RecipientID))
 	})
 	n := min(4096, len(chunks)-offset)
 	body, _ := json.Marshal(chunks[offset : offset+n])
