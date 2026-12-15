@@ -104,12 +104,5 @@ type ConfirmChunkResult struct {
 
 // ConfirmChunkResult — результат чтения и обновлённый узел.
 type ReadChunkResult struct {
-	Valid         bool   `json:"valid"`
-}
-
-// Signal — WebRTC signal для пира.
-type Signal struct {
-	From string `json:"from"`
-	Type string `json:"type"`
-	Data string `json:"data"`
+	Valid bool `json:"valid"`
 }

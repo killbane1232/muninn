@@ -8,7 +8,6 @@ import (
 )
 
 var (
-	ErrUnavailable       = errors.New("mesh temporarily unavailable")
 	ErrNotFound          = errors.New("peer not found")
 	ErrInvalidPeer       = errors.New("invalid peer data")
 	ErrInvalidKey        = errors.New("invalid key")
@@ -57,7 +56,6 @@ func peerFlagExponent(flag model.PeerFlag) int {
 // Store — хранилище телефонной книги.
 type Store interface {
 	Upsert(ctx context.Context, req model.RegisterRequest) error
-	Refresh(ctx context.Context, req model.RefreshRequest) error
 	Get(ctx context.Context, id string) (model.Peer, error)
 	GetByKey(ctx context.Context, login string, signature string) ([]model.Peer, error)
 	Delete(ctx context.Context, id string) error
@@ -73,7 +71,5 @@ type Store interface {
 
 	GetBestThickPeers(ctx context.Context, n int) ([]model.Peer, error)
 
-	SetSignal(ctx context.Context, peerID string, sig model.Signal) error
-	PollSignals(ctx context.Context, peerID string) ([]model.Signal, error)
 	DeleteExpiredChunks(ctx context.Context) (int64, error)
 }

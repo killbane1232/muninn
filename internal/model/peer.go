@@ -13,17 +13,16 @@ const (
 
 // Peer — запись в телефонной книге P2P-узла.
 type Peer struct {
-	SignalConnected bool         `json:"signal_connected,omitempty"`
-	ID              string       `json:"id"`
-	Login           string       `json:"login"`
-	EncryptionKey   string       `json:"encryption_key,omitempty"`
-	SignatureKey    string       `json:"signature_key,omitempty"`
-	LastSeen        time.Time    `json:"last_seen"`
-	TTLSeconds      int          `json:"ttl_seconds"`
-	QualityScore    int          `json:"QualityScore"`
-	Quality         QualityStats `json:"Quality"`
-	PeerFlag        PeerFlag     `json:"peer_flag,omitempty"`
-	Fake            bool         `json:"is_fake,omitempty"`
+	ID            string       `json:"id"`
+	Login         string       `json:"login"`
+	EncryptionKey string       `json:"encryption_key,omitempty"`
+	SignatureKey  string       `json:"signature_key,omitempty"`
+	LastSeen      time.Time    `json:"last_seen"`
+	TTLSeconds    int          `json:"ttl_seconds"`
+	QualityScore  int          `json:"QualityScore"`
+	Quality       QualityStats `json:"Quality"`
+	PeerFlag      PeerFlag     `json:"peer_flag,omitempty"`
+	Fake          bool         `json:"is_fake,omitempty"`
 }
 
 func (p Peer) Key() string {
@@ -41,11 +40,4 @@ type RegisterRequest struct {
 	TTLSeconds    int      `json:"ttl_seconds,omitempty"`
 	PeerFlag      PeerFlag `json:"peer_flag,omitempty"`
 	Fake          *bool    `json:"fake,omitempty"`
-}
-
-// RefreshRequest — тело запроса на обновление узла.
-type RefreshRequest struct {
-	ID           string `json:"id"`
-	Login        string `json:"login"`
-	SignatureKey string `json:"signature_key,omitempty"`
 }

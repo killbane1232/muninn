@@ -9,25 +9,7 @@ import (
 	"strings"
 
 	"github.com/killbane1232/muninn/internal/model"
-	"github.com/killbane1232/muninn/internal/rnsnet"
 )
-
-func (s *Server) EnableRNS(configPath, keyPath string) (string, error) {
-	if s.Mesh != nil {
-		return "", fmt.Errorf("HTTP mesh cannot be enabled in RNS mode")
-	}
-	n, err := rnsnet.New(configPath, keyPath, rnsnet.APIService)
-	if err != nil {
-		return "", err
-	}
-	if err = n.ServeHTTP(s.Handler, s.authorizeRNS); err != nil {
-		n.Close()
-		return "", err
-	}
-	s.RNS = n
-	go s.inbox.run(n.Context(), func(peer string) { n.Notify(peer, []byte(inboxNotice)) })
-	return "rns://" + n.Address(), nil
-}
 
 func (s *Server) authorizeRNS(peer string, r *http.Request, body []byte) error {
 	if r.Method == http.MethodGet {

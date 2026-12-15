@@ -74,3 +74,28 @@ func TestRNSMutationsRequireEndpointOwnership(t *testing.T) {
 		t.Fatal("accepted forged reporter")
 	}
 }
+
+func TestRNSDirectoryRoutes(t *testing.T) {
+	s := &Server{store: store.NewMemory(), inbox: newInboxHub()}
+	mux := s.routes()
+	for _, tc := range []struct {
+		method, path string
+		want         int
+	}{
+		{"GET", "/health", 200},
+		{"GET", "/api/v1/peers", 200},
+		{"GET", "/api/v1/peers/best/thick", 200},
+		{"GET", "/api/v1/recipient/chunks?recipient_id=test", 200},
+		{"GET", "/api/v1/ws", 404},
+		{"GET", "/api/v1/peers/test/signals", 404},
+		{"POST", "/api/v1/peers/test/signals", 404},
+		{"POST", "/api/v1/mesh/rpc", 404},
+		{"PUT", "/api/v1/peers", 405},
+	} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		if rec.Code != tc.want {
+			t.Errorf("%s %s: got %d, want %d", tc.method, tc.path, rec.Code, tc.want)
+		}
+	}
+}
