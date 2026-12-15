@@ -57,7 +57,7 @@ func TestRNSChunkCommitAndHolderRenewal(t *testing.T) {
 	}
 	file.Signature = sign.Sign(key, sign.ExpectedPayload("shared", 0, file.Hash))
 	message := file
-	message.ChunkIndex, message.Persist, message.RecipientID = 1, false, "bob"
+	message.ChunkIndex, message.Persist, message.RecipientID, message.TTL = 1, false, "bob", 0
 	batch := model.RegisterChunkBatchRequest{Chunks: []model.RegisterChunkBatchEntry{message, file}}
 	call(senderID, "POST", uri, batch, 401)
 	if got := s.inbox.revision; got != 0 {
@@ -71,6 +71,9 @@ func TestRNSChunkCommitAndHolderRenewal(t *testing.T) {
 		}
 		if len(rows) != count || count > 0 && (rows[0].ChunkIndex != 0 || rows[0].TTL != ttl || rows[0].RecipientID != "") {
 			t.Fatalf("unexpected placements: %+v", rows)
+		}
+		if count == 2 && rows[1].TTL != 86400 {
+			t.Fatalf("unexpected message TTL: %d", rows[1].TTL)
 		}
 	}
 	checkFile(0, 0)
@@ -89,5 +92,5 @@ func TestRNSChunkCommitAndHolderRenewal(t *testing.T) {
 	checkFile(2, 240)
 	file.TTL = 0
 	call(holderID, "POST", uri, model.RegisterChunkBatchRequest{Chunks: []model.RegisterChunkBatchEntry{file}}, 204)
-	checkFile(2, 0)
+	checkFile(2, 31_536_000)
 }

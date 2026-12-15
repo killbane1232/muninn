@@ -245,8 +245,8 @@ func (s *MemoryStore) SetChunkHashes(ctx context.Context, fileID string, entries
 		key := placementOf(e.ChunkRecord)
 		old := s.chunks[key]
 		if old != nil {
-			extend := e.holder && e.Persist && old.Persist && old.TTL > 0 && e.TTL != old.TTL &&
-				(e.TTL == 0 || now+int64(e.TTL) > old.CreatedAt+int64(old.TTL))
+			extend := e.holder && e.Persist && old.Persist && e.TTL != old.TTL &&
+				now+int64(e.TTL) > old.CreatedAt+int64(old.TTL)
 			if liveChunk(old, now) && !extend {
 				continue
 			}

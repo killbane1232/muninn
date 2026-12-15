@@ -14,6 +14,17 @@ import (
 
 func newTestPostgresStore(t *testing.T) *dbStore {
 	t.Helper()
+	st, err := NewDB(driverPostgres, testPostgresDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+// Keep a private schema across closes and reopens during upgrade tests.
+func testPostgresDSN(t *testing.T) string {
+	t.Helper()
 	dsn := os.Getenv("MUNINN_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("set MUNINN_TEST_POSTGRES_DSN to run PostgreSQL store tests")
@@ -34,12 +45,9 @@ func newTestPostgresStore(t *testing.T) *dbStore {
 		}
 	})
 	config.RuntimeParams["search_path"] = schema
-	db := stdlib.OpenDB(*config)
-	t.Cleanup(func() { _ = db.Close() })
-	if err := runMigrations(db, "pgx"); err != nil {
-		t.Fatal(err)
-	}
-	return &dbStore{db: db, driver: driverPostgres}
+	name := stdlib.RegisterConnConfig(config)
+	t.Cleanup(func() { stdlib.UnregisterConnConfig(name) })
+	return name
 }
 
 func TestDBUpsertFakeFlag(t *testing.T) {
