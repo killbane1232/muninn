@@ -3,9 +3,9 @@ package store
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"log"
+	"net/url"
 	"strings"
 	"time"
 
@@ -23,7 +23,7 @@ var driverMap = map[string]string{
 }
 
 var defaultDSN = map[string]string{
-	driverSQLite:   "file:muninn.db?cache=shared&_journal_mode=WAL",
+	driverSQLite:   "file:muninn.db",
 	driverPostgres: "postgres://localhost:5432/muninn?sslmode=disable",
 }
 
@@ -32,7 +32,37 @@ type dbStore struct {
 	driver string
 }
 
-func NewDB(driver, dsn string) (Store, error) {
+// Configure each modernc.org/sqlite connection, including connections opened
+// later for nested peer lookups. A deferred read-to-write transaction can
+// fail with SQLITE_BUSY_SNAPSHOT even with a busy timeout, so take the writer
+// reservation at BeginTx. Leave explicit operator settings intact.
+func sqliteDSN(dsn string) (string, error) {
+	path, query, _ := strings.Cut(dsn, "?")
+	values, err := url.ParseQuery(query)
+	if err != nil {
+		return "", fmt.Errorf("sqlite options: %w", err)
+	}
+	hasPragma := func(name string) bool {
+		for _, raw := range values["_pragma"] {
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(raw)), name) {
+				return true
+			}
+		}
+		return false
+	}
+	if !values.Has("_busy_timeout") && !values.Has("_timeout") && !hasPragma("busy_timeout") {
+		values.Set("_busy_timeout", "5000")
+	}
+	if !values.Has("_journal_mode") && !values.Has("_journal") && !hasPragma("journal_mode") {
+		values.Set("_journal_mode", "WAL")
+	}
+	if !values.Has("_txlock") {
+		values.Set("_txlock", "immediate")
+	}
+	return path + "?" + values.Encode(), nil
+}
+
+func NewDB(driver, dsn string) (*dbStore, error) {
 	sqlDriver, ok := driverMap[driver]
 	if !ok {
 		return nil, fmt.Errorf("unsupported driver: %s", driver)
@@ -40,6 +70,13 @@ func NewDB(driver, dsn string) (Store, error) {
 
 	if dsn == "" {
 		dsn = defaultDSN[driver]
+	}
+	if driver == driverSQLite {
+		var err error
+		dsn, err = sqliteDSN(dsn)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	db, err := sql.Open(sqlDriver, dsn)
@@ -182,7 +219,7 @@ func (s *dbStore) ReportChunk(ctx context.Context, sourcePeerID string, req mode
 		return model.ChunkReportResult{}, ErrInvalidChunk
 	}
 
-	reporter, err := signingPeer(ctx, s, reporterID)
+	reporter, err := s.Get(ctx, reporterID)
 	if err != nil {
 		log.Printf("report peer=%s not found", reporterID)
 		return model.ChunkReportResult{}, ErrNotFound
@@ -277,7 +314,7 @@ func (s *dbStore) ConfirmChunk(ctx context.Context, req model.ConfirmChunkReques
 	defer tx.Rollback()
 	if valid {
 		// Compare-and-set inside the quality transaction makes concurrent retries
-		// idempotent, including after a partially successful mesh fanout.
+		// idempotent after a lost response.
 		result, err := tx.ExecContext(ctx,
 			`UPDATE chunks SET confirmed = 1, updated_at = $1 WHERE file_id = $2 AND chunk_index = $3 AND recipient_id = $4 AND confirmed = 0`,
 			time.Now().Unix(), fileID, req.ChunkIndex, recipientKey)
@@ -350,53 +387,6 @@ func (s *dbStore) ReadChunk(ctx context.Context, req model.ReadChunkRequest) (mo
 	return model.ReadChunkResult{Valid: true}, nil
 }
 
-func (s *dbStore) SetSignal(ctx context.Context, peerID string, sig model.Signal) error {
-	peerID = strings.TrimSpace(peerID)
-	if peerID == "" || sig.From == "" || sig.Type == "" {
-		return ErrInvalidChunk
-	}
-	if _, err := s.getPeerByID(ctx, peerID); err != nil {
-		return ErrNotFound
-	}
-	now := time.Now().UTC().Unix()
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO signals (peer_id, sig_from, sig_type, sig_data, created_at) VALUES ($1, $2, $3, $4, $5)`,
-		peerID, sig.From, sig.Type, sig.Data, now,
-	)
-	return err
-}
-
-func (s *dbStore) PollSignals(ctx context.Context, peerID string) ([]model.Signal, error) {
-	peerID = strings.TrimSpace(peerID)
-	if peerID == "" {
-		return nil, ErrInvalidChunk
-	}
-
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT sig_from, sig_type, sig_data FROM signals WHERE peer_id = $1`, peerID,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("query signals: %w", err)
-	}
-	defer rows.Close()
-
-	var sigs []model.Signal
-	for rows.Next() {
-		var sig model.Signal
-		if err := rows.Scan(&sig.From, &sig.Type, &sig.Data); err != nil {
-			return nil, fmt.Errorf("scan signal: %w", err)
-		}
-		sigs = append(sigs, sig)
-	}
-
-	s.db.ExecContext(ctx, `DELETE FROM signals WHERE peer_id = $1`, peerID)
-
-	if sigs == nil {
-		return []model.Signal{}, nil
-	}
-	return sigs, nil
-}
-
 func (s *dbStore) DeleteExpiredChunks(ctx context.Context) (int64, error) {
 	var stmt string
 	switch s.driver {
@@ -409,21 +399,9 @@ func (s *dbStore) DeleteExpiredChunks(ctx context.Context) (int64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("delete expired chunks: %w", err)
 	}
-	switch s.driver {
-	case "sqlite":
-		stmt = `DELETE FROM signals WHERE persist = 0 AND created_at + 5 < unixepoch()`
-	case driverPostgres:
-		stmt = `DELETE FROM signals WHERE persist = 0 AND created_at + 5 < extract(epoch from now())`
-	}
-	_, _ = s.db.ExecContext(ctx, stmt)
 	return result.RowsAffected()
 }
 
 func (s *dbStore) Close() error {
 	return s.db.Close()
-}
-
-func jsonString(v any) string {
-	b, _ := json.Marshal(v)
-	return string(b)
 }

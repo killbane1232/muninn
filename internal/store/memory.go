@@ -16,11 +16,10 @@ const defaultTTL = 300
 
 // MemoryStore — потокобезопасное in-memory хранилище.
 type MemoryStore struct {
-	mu      sync.RWMutex
-	peers   map[string]model.Peer
-	logins  map[string][]string
-	chunks  []chunkRecordEntry
-	signals map[string][]model.Signal
+	mu     sync.RWMutex
+	peers  map[string]model.Peer
+	logins map[string][]string
+	chunks []chunkRecordEntry
 }
 
 type chunkRecordEntry struct {
@@ -39,9 +38,8 @@ type chunkRecordEntry struct {
 
 func NewMemory() *MemoryStore {
 	return &MemoryStore{
-		peers:   make(map[string]model.Peer),
-		logins:  make(map[string][]string),
-		signals: make(map[string][]model.Signal),
+		peers:  make(map[string]model.Peer),
+		logins: make(map[string][]string),
 	}
 }
 
@@ -100,29 +98,6 @@ func (s *MemoryStore) Upsert(_ context.Context, req model.RegisterRequest) error
 
 	s.logins[peer.Key()] = append(s.logins[peer.Key()], id)
 	s.peers[id] = peer
-	return nil
-}
-
-func (s *MemoryStore) Refresh(_ context.Context, req model.RefreshRequest) error {
-	id := strings.TrimSpace(req.ID)
-	if id == "" {
-		return ErrInvalidPeer
-	}
-	login := strings.TrimSpace(req.Login)
-	signature := strings.TrimSpace(req.SignatureKey)
-	if login == "" || signature == "" {
-		return ErrInvalidKey
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	existing, ok := s.peers[id]
-	if !ok || existing.Login != login || existing.SignatureKey != signature {
-		return ErrNotFound
-	}
-	existing.LastSeen = time.Now().UTC()
-	s.peers[id] = existing
 	return nil
 }
 
@@ -310,7 +285,7 @@ func (s *MemoryStore) ReportChunk(ctx context.Context, sourcePeerID string, req 
 
 	key := chunkKey(fileID, req.ChunkIndex)
 
-	reporter, err := signingPeer(ctx, s, reporterID)
+	reporter, err := s.Get(ctx, reporterID)
 	if err != nil {
 		return model.ChunkReportResult{}, err
 	}
@@ -392,7 +367,7 @@ func (s *MemoryStore) ConfirmChunk(ctx context.Context, req model.ConfirmChunkRe
 	}
 
 	senderPeer, ok := s.peerByKey(entry.SenderID)
-	if !ok && ctx.Value(resolverKey{}) == nil {
+	if !ok {
 		return model.ConfirmChunkResult{}, ErrNotFound
 	}
 
@@ -416,7 +391,7 @@ func (s *MemoryStore) ConfirmChunk(ctx context.Context, req model.ConfirmChunkRe
 	if alreadyConfirmed && valid {
 		delta = 0
 	}
-	if ok && delta != 0 {
+	if delta != 0 {
 		senderPeer.QualityScore += delta
 		s.peers[senderPeer.ID] = senderPeer
 	}
@@ -549,35 +524,6 @@ func parseChunkKey(key string) (string, int) {
 	}
 	idx, _ := strconv.Atoi(parts[1])
 	return parts[0], idx
-}
-
-func (s *MemoryStore) SetSignal(_ context.Context, peerID string, sig model.Signal) error {
-	peerID = strings.TrimSpace(peerID)
-	if peerID == "" || sig.From == "" || sig.Type == "" {
-		return ErrInvalidChunk
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.peers[peerID]; !ok {
-		return ErrNotFound
-	}
-	s.signals[peerID] = append(s.signals[peerID], sig)
-	return nil
-}
-
-func (s *MemoryStore) PollSignals(_ context.Context, peerID string) ([]model.Signal, error) {
-	peerID = strings.TrimSpace(peerID)
-	if peerID == "" {
-		return nil, ErrInvalidChunk
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	sigs := s.signals[peerID]
-	delete(s.signals, peerID)
-	if sigs == nil {
-		return []model.Signal{}, nil
-	}
-	return sigs, nil
 }
 
 func (s *MemoryStore) GetBestThickPeers(_ context.Context, n int) ([]model.Peer, error) {

@@ -132,41 +132,6 @@ func (s *dbStore) Upsert(ctx context.Context, req model.RegisterRequest) error {
 	return nil
 }
 
-func (s *dbStore) Refresh(ctx context.Context, req model.RefreshRequest) error {
-	id := strings.TrimSpace(req.ID)
-	sigKey := strings.TrimSpace(req.SignatureKey)
-	login := strings.TrimSpace(req.Login)
-
-	if id == "" {
-		return ErrInvalidPeer
-	}
-	if login == "" || sigKey == "" {
-		return ErrInvalidKey
-	}
-
-	now := time.Now().UTC()
-	nowUnix := now.Unix()
-
-	result, err := s.db.ExecContext(ctx,
-		`UPDATE peers SET
-			last_seen = $1
-		 WHERE id = $2 AND login = $3 AND signature_key = $4`,
-		nowUnix, id, login, sigKey,
-	)
-	if err != nil {
-		return fmt.Errorf("refresh peer: %w", err)
-	}
-	updated, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("refresh peer rows affected: %w", err)
-	}
-	if updated == 0 {
-		return ErrNotFound
-	}
-
-	return nil
-}
-
 func (s *dbStore) Get(ctx context.Context, id string) (model.Peer, error) {
 	return s.getPeerByID(ctx, strings.TrimSpace(id))
 }

@@ -20,10 +20,3 @@ CREATE TABLE IF NOT EXISTS chunks (
     recipient_id TEXT NOT NULL DEFAULT '',
     holder_peer_id TEXT NOT NULL DEFAULT ''
 );
-CREATE TABLE IF NOT EXISTS signals (
-    peer_id TEXT NOT NULL,
-    sig_from TEXT NOT NULL,
-    sig_type TEXT NOT NULL,
-    sig_data TEXT NOT NULL,
-    created_at BIGINT NOT NULL DEFAULT extract(epoch from now())
-);

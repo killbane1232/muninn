@@ -4,73 +4,56 @@ import (
 	"context"
 	"log"
 	"net/http"
+	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/killbane1232/muninn/internal/handler"
-	"github.com/killbane1232/muninn/internal/mesh"
-	"github.com/killbane1232/muninn/internal/store"
-	"github.com/killbane1232/muninn/internal/webrtc"
-
 	"github.com/killbane1232/muninn/internal/rnsnet"
+	"github.com/killbane1232/muninn/internal/store"
 )
 
 type Server struct {
-	RNS *rnsnet.Network
-	*http.Server
-	RTC    *webrtc.Handler
-	Mesh   *mesh.Mesh
-	cancel context.CancelFunc
-	store  store.Store
-	cfg    Config
-	inbox  *inboxHub
+	network *rnsnet.Network
+	store   store.Store
+	inbox   *inboxHub
+	workers sync.WaitGroup
 }
 
-type Config struct {
-	Mesh            mesh.Config
-	Addr            string
-	ReadTimeout     time.Duration
-	WriteTimeout    time.Duration
-	ShutdownTimeout time.Duration
-	PurgeInterval   time.Duration
-}
-
-func DefaultConfig() Config {
-	return Config{
-		Addr:            ":8080",
-		ReadTimeout:     10 * time.Second,
-		WriteTimeout:    10 * time.Second,
-		ShutdownTimeout: 15 * time.Second,
-		PurgeInterval:   1 * time.Hour,
+func Listen(configPath string, st store.Store, purgeInterval time.Duration) (*Server, error) {
+	keyPath := filepath.Join(filepath.Dir(configPath), "muninn.identity")
+	n, err := rnsnet.New(configPath, keyPath, rnsnet.APIService)
+	if err != nil {
+		return nil, err
 	}
+	s := &Server{network: n, store: st, inbox: newInboxHub()}
+	if err := n.ServeHTTP(s.routes(), s.authorizeRNS); err != nil {
+		n.Close()
+		return nil, err
+	}
+	s.workers.Go(func() {
+		s.inbox.run(n.Context(), func(peer string) { n.Notify(peer, []byte(inboxNotice)) })
+	})
+	if purgeInterval > 0 {
+		s.workers.Go(func() { s.cleanChunks(n.Context(), purgeInterval) })
+	}
+	return s, nil
 }
 
-func NewServer(cfg Config, st store.Store) (*Server, error) {
-	inbox := newInboxHub()
-	st = inboxStore{Store: st, hub: inbox}
-	rtc := webrtc.NewHandler(st)
+func (s *Server) Address() string { return "rns://" + s.network.Address() }
+
+func (s *Server) Close() {
+	s.network.Close()
+	s.workers.Wait()
+}
+
+// routes dispatches requests inside the authenticated /muninn/v1 RNS service.
+func (s *Server) routes() http.Handler {
+	pb := &handler.Phonebook{Store: inboxStore{Store: s.store, hub: s.inbox}}
 	mux := http.NewServeMux()
-	var network *mesh.Mesh
-	var directory store.Store = st
-	if cfg.Mesh.Enabled {
-		var err error
-		network, err = mesh.New(cfg.Mesh, st, rtc.DeliverLocal)
-		if err != nil {
-			return nil, err
-		}
-		directory = network
-		network.RegisterRoutes(mux)
-		rtc.RouteSignal = network.SetSignal
-		network.SignalConnected = rtc.IsConnected
-		rtc.PollSignals = network.PollSignals
-	}
-	pb := &handler.Phonebook{Store: directory, SendSignal: rtc.DeliverLocal}
-	if network != nil {
-		pb.SendSignal = network.SetSignal
-	}
 	mux.HandleFunc("GET /health", pb.Health)
 	mux.HandleFunc("GET /api/v1/peers", pb.List)
 	mux.HandleFunc("POST /api/v1/peers", pb.Register)
-	mux.HandleFunc("PUT /api/v1/peers", pb.Refresh)
 	mux.HandleFunc("GET /api/v1/peers/{id}", pb.Get)
 	mux.HandleFunc("GET /api/v1/keys/{login}", pb.GetByKey)
 	mux.HandleFunc("GET /api/v1/peers/best/thick", pb.GetBestThickPeers)
@@ -84,66 +67,25 @@ func NewServer(cfg Config, st store.Store) (*Server, error) {
 	mux.HandleFunc("POST /api/v1/files/{file_id}/chunks", pb.RegisterChunkBatch)
 	mux.HandleFunc("GET /api/v1/files/{file_id}/chunks", pb.GetChunksByFileID)
 	mux.HandleFunc("GET /api/v1/recipient/chunks", pb.GetChunksByRecipient)
-	mux.HandleFunc("POST /api/v1/peers/{id}/signals", pb.SetSignal)
-	mux.HandleFunc("GET /api/v1/peers/{id}/signals", pb.PollSignals)
 	mux.HandleFunc("POST /api/v1/chunks/read", pb.ReadChunk)
-	mux.HandleFunc("/api/v1/ws", rtc.HandleWebSocket)
-
-	srv := &Server{
-		Server: &http.Server{
-			Addr:         cfg.Addr,
-			Handler:      mux,
-			ReadTimeout:  cfg.ReadTimeout,
-			WriteTimeout: cfg.WriteTimeout,
-		},
-		RTC:   rtc,
-		Mesh:  network,
-		store: st,
-		cfg:   cfg,
-		inbox: inbox,
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	srv.cancel = cancel
-	mux.HandleFunc("POST /api/v1/inbox/watch", srv.watchInbox)
-	if network != nil {
-		network.Start(ctx)
-	}
-	srv.startChunkCleaner(ctx, cfg.PurgeInterval)
-	return srv, nil
+	mux.HandleFunc("POST /api/v1/inbox/watch", s.watchInbox)
+	return mux
 }
 
-func (s *Server) startChunkCleaner(ctx context.Context, interval time.Duration) {
-	if interval <= 0 {
-		return
-	}
-	go func() {
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-			}
-			n, err := s.store.DeleteExpiredChunks(ctx)
-			if err != nil {
-				log.Printf("chunk cleanup: %v", err)
-			} else if n > 0 {
-				log.Printf("chunk cleanup: removed %d expired chunks", n)
-			}
+func (s *Server) cleanChunks(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
 		}
-	}()
-}
-
-func (s *Server) Shutdown(ctx context.Context) error {
-	s.cancel()
-	if s.RNS != nil {
-		s.RNS.Close()
+		n, err := s.store.DeleteExpiredChunks(ctx)
+		if err != nil {
+			log.Printf("chunk cleanup: %v", err)
+		} else if n > 0 {
+			log.Printf("chunk cleanup: removed %d expired chunks", n)
+		}
 	}
-	s.RTC.CloseAll()
-	if s.Mesh != nil {
-		s.Mesh.Close()
-	}
-	return s.Server.Shutdown(ctx)
 }

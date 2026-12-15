@@ -165,29 +165,6 @@ func TestMultipleKeysPerPeer(t *testing.T) {
 	}
 }
 
-func TestRefreshRequiresExistingMatchingPeer(t *testing.T) {
-	ctx := context.Background()
-	s := store.NewMemory()
-	req := model.RefreshRequest{ID: "node-1", Login: "login-1", SignatureKey: "sig-1"}
-
-	if err := s.Refresh(ctx, req); err != store.ErrNotFound {
-		t.Fatalf("refresh missing peer: got %v, want %v", err, store.ErrNotFound)
-	}
-	if err := s.Upsert(ctx, model.RegisterRequest{
-		ID: "node-1", Login: "login-1", SignatureKey: "sig-1",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	wrongKey := req
-	wrongKey.SignatureKey = "wrong-signature"
-	if err := s.Refresh(ctx, wrongKey); err != store.ErrNotFound {
-		t.Fatalf("refresh wrong identity: got %v, want %v", err, store.ErrNotFound)
-	}
-	if err := s.Refresh(ctx, req); err != nil {
-		t.Fatalf("refresh existing peer: %v", err)
-	}
-}
-
 func TestKeyCollisionDifferentSignatures(t *testing.T) {
 	ctx := context.Background()
 	s := store.NewMemory()

@@ -17,32 +17,8 @@ func newTestSQLiteStore(t *testing.T) *dbStore {
 	if err != nil {
 		t.Fatal(err)
 	}
-	db := st.(*dbStore)
-	t.Cleanup(func() { _ = db.db.Close() })
-	return db
-}
-
-func TestDBRefreshRequiresExistingMatchingPeer(t *testing.T) {
-	ctx := context.Background()
-	st := newTestSQLiteStore(t)
-	req := model.RefreshRequest{ID: "node-1", Login: "login-1", SignatureKey: "sig-1"}
-
-	if err := st.Refresh(ctx, req); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("refresh missing peer: got %v, want %v", err, ErrNotFound)
-	}
-	if err := st.Upsert(ctx, model.RegisterRequest{
-		ID: "node-1", Login: "login-1", SignatureKey: "sig-1", TTLSeconds: 120,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	wrongKey := req
-	wrongKey.SignatureKey = "wrong-signature"
-	if err := st.Refresh(ctx, wrongKey); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("refresh wrong identity: got %v, want %v", err, ErrNotFound)
-	}
-	if err := st.Refresh(ctx, req); err != nil {
-		t.Fatalf("refresh existing peer: %v", err)
-	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
 }
 
 func TestDBUpsertUpdatesPeerIdentity(t *testing.T) {
@@ -113,9 +89,8 @@ func TestSQLiteLoginMigrationBackfillsLegacyPeerKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dbStore := st.(*dbStore)
-	t.Cleanup(func() { _ = dbStore.db.Close() })
-	peers, err := dbStore.GetByKey(context.Background(), "legacy-login", "legacy-sig")
+	t.Cleanup(func() { _ = st.Close() })
+	peers, err := st.GetByKey(context.Background(), "legacy-login", "legacy-sig")
 	if err != nil || len(peers) != 1 || peers[0].ID != "node-1" {
 		t.Fatalf("migrated key lookup: peers=%+v err=%v", peers, err)
 	}

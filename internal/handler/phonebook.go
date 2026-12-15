@@ -1,20 +1,23 @@
 package handler
 
 import (
-	"context"
+	"cmp"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
+	"slices"
 	"strconv"
 
 	"github.com/killbane1232/muninn/internal/model"
+	"github.com/killbane1232/muninn/internal/rnsnet"
 	"github.com/killbane1232/muninn/internal/store"
 )
 
 type Phonebook struct {
-	Store      store.Store
-	SendSignal func(context.Context, string, model.Signal) error
+	Store store.Store
 }
 
 func (h *Phonebook) Register(w http.ResponseWriter, r *http.Request) {
@@ -26,22 +29,6 @@ func (h *Phonebook) Register(w http.ResponseWriter, r *http.Request) {
 	log.Printf("Registering %s", req.ID)
 
 	err := h.Store.Upsert(r.Context(), req)
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, "")
-}
-
-func (h *Phonebook) Refresh(w http.ResponseWriter, r *http.Request) {
-	var req model.RefreshRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid json body")
-		return
-	}
-	log.Printf("Refreshing %s", req.ID)
-
-	err := h.Store.Refresh(r.Context(), req)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -282,10 +269,7 @@ func (h *Phonebook) GetChunksByRecipient(w http.ResponseWriter, r *http.Request)
 		writeStoreError(w, err)
 		return
 	}
-	if chunks == nil {
-		chunks = []model.ChunkRecord{}
-	}
-	writeJSON(w, http.StatusOK, chunks)
+	writeChunkRecords(w, r, chunks)
 }
 
 func (h *Phonebook) GetChunksByFileID(w http.ResponseWriter, r *http.Request) {
@@ -300,10 +284,51 @@ func (h *Phonebook) GetChunksByFileID(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	writeChunkRecords(w, r, chunks)
+}
+
+// Paging is opt-in. Older clients still get one JSON array. The RNS adapter
+// wraps the response body in Base64, so leave room for that expansion.
+func writeChunkRecords(w http.ResponseWriter, r *http.Request, chunks []model.ChunkRecord) {
 	if chunks == nil {
 		chunks = []model.ChunkRecord{}
 	}
-	writeJSON(w, http.StatusOK, chunks)
+	query := r.URL.Query()
+	if !query.Has("offset") {
+		writeJSON(w, http.StatusOK, chunks)
+		return
+	}
+	offset, err := strconv.Atoi(query.Get("offset"))
+	if err != nil || offset < 0 || offset > len(chunks) {
+		writeError(w, http.StatusBadRequest, "invalid chunk offset")
+		return
+	}
+	// SQL rows have no implicit order. Detect concurrent changes between
+	// pages so the caller can retry instead of skipping a recipient's data.
+	slices.SortFunc(chunks, func(a, b model.ChunkRecord) int {
+		return cmp.Or(cmp.Compare(a.FileID, b.FileID), cmp.Compare(a.ChunkIndex, b.ChunkIndex),
+			cmp.Compare(a.PeerID, b.PeerID), cmp.Compare(a.CreatedAt, b.CreatedAt), cmp.Compare(a.Hash, b.Hash))
+	})
+	n := min(4096, len(chunks)-offset)
+	body, _ := json.Marshal(chunks[offset : offset+n])
+	for len(body) > rnsnet.MaxPayload/2 {
+		if n <= 1 {
+			writeError(w, http.StatusRequestEntityTooLarge, "chunk record too large")
+			return
+		}
+		n /= 2
+		body, _ = json.Marshal(chunks[offset : offset+n])
+	}
+	if offset > 0 || n < len(chunks) {
+		digest := sha256.New()
+		_ = json.NewEncoder(digest).Encode(chunks)
+		w.Header().Set("ETag", fmt.Sprintf("\"%x\"", digest.Sum(nil)))
+	}
+	if next := offset + n; next < len(chunks) {
+		w.Header().Set("X-Muninn-Next-Offset", strconv.Itoa(next))
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(body)
 }
 
 func (h *Phonebook) ReadChunk(w http.ResponseWriter, r *http.Request) {
@@ -319,45 +344,6 @@ func (h *Phonebook) ReadChunk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, result)
-}
-
-func (h *Phonebook) SetSignal(w http.ResponseWriter, r *http.Request) {
-	peerID := r.PathValue("id")
-	if peerID == "" {
-		writeError(w, http.StatusBadRequest, "peer id required")
-		return
-	}
-	var sig model.Signal
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&sig); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid json body")
-		return
-	}
-	send := h.SendSignal
-	if send == nil {
-		send = h.Store.SetSignal
-	}
-	if err := send(r.Context(), peerID, sig); err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (h *Phonebook) PollSignals(w http.ResponseWriter, r *http.Request) {
-	peerID := r.PathValue("id")
-	if peerID == "" {
-		writeError(w, http.StatusBadRequest, "peer id required")
-		return
-	}
-	sigs, err := h.Store.PollSignals(r.Context(), peerID)
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	if sigs == nil {
-		sigs = []model.Signal{}
-	}
-	writeJSON(w, http.StatusOK, sigs)
 }
 
 func (h *Phonebook) GetBestThickPeers(w http.ResponseWriter, r *http.Request) {
@@ -390,8 +376,6 @@ func (h *Phonebook) Health(w http.ResponseWriter, _ *http.Request) {
 func writeStoreError(w http.ResponseWriter, err error) {
 	log.Printf("Store error %v", err)
 	switch {
-	case errors.Is(err, store.ErrUnavailable):
-		writeError(w, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, store.ErrNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, store.ErrInvalidPeer), errors.Is(err, store.ErrInvalidKey), errors.Is(err, store.ErrKeyTaken), errors.Is(err, store.ErrInvalidChunk), errors.Is(err, store.ErrNoSigningKey):
