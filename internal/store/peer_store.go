@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"sort"
 	"strings"
 	"time"
 
@@ -14,11 +13,12 @@ import (
 	"github.com/killbane1232/muninn/internal/sign"
 )
 
-var SELECT = `
+const selectActivePeers = `
 SELECT
 id, login, encryption_key, signature_key,
 last_seen, ttl_seconds, quality_score, quality_valid, quality_invalid,
 peer_flag, is_fake FROM peers
+WHERE last_seen + CASE WHEN ttl_seconds > 0 THEN ttl_seconds ELSE $1 END > $2
 `
 
 func (s *dbStore) Upsert(ctx context.Context, req model.RegisterRequest) error {
@@ -147,83 +147,44 @@ func (s *dbStore) queryPeerByID(ctx context.Context, db interface {
 		return model.Peer{}, ErrInvalidPeer
 	}
 
-	var peer model.Peer
-	var lastSeenUnix int64
-	var qValid, qInvalid int
-	var peerFlag string
-
-	err := db.QueryRowContext(ctx,
-		SELECT+` WHERE id = $1`, id,
-	).Scan(
-		&peer.ID, &peer.Login, &peer.EncryptionKey,
-		&peer.SignatureKey, &lastSeenUnix, &peer.TTLSeconds,
-		&peer.QualityScore, &qValid, &qInvalid, &peerFlag, &peer.Fake,
-	)
-	peer.PeerFlag = model.PeerFlag(peerFlag)
-	if err == sql.ErrNoRows {
-		log.Printf("get peer=%s not found", id)
+	peer, err := scanPeer(db.QueryRowContext(ctx, selectActivePeers+` AND id = $3`, defaultTTL, time.Now().Unix(), id))
+	if errors.Is(err, sql.ErrNoRows) {
 		return model.Peer{}, ErrNotFound
 	}
-	if err != nil {
+	return peer, err
+}
+
+func scanPeer(row interface{ Scan(...any) error }) (model.Peer, error) {
+	var peer model.Peer
+	var lastSeen int64
+	if err := row.Scan(&peer.ID, &peer.Login, &peer.EncryptionKey, &peer.SignatureKey,
+		&lastSeen, &peer.TTLSeconds, &peer.QualityScore, &peer.Quality.ValidReports,
+		&peer.Quality.InvalidReports, &peer.PeerFlag, &peer.Fake); err != nil {
 		return model.Peer{}, fmt.Errorf("scan peer: %w", err)
 	}
-
-	peer.LastSeen = time.Unix(lastSeenUnix, 0).UTC()
-	peer.Quality = model.QualityStats{ValidReports: qValid, InvalidReports: qInvalid}
-
-	if s.isExpired(peer, time.Now().UTC()) {
-		log.Printf("get peer=%s not found", id)
-		return model.Peer{}, ErrNotFound
-	}
-
+	peer.LastSeen = time.Unix(lastSeen, 0).UTC()
 	return peer, nil
 }
 
-func (s *dbStore) getPeerByKey(ctx context.Context, key string) ([]model.Peer, error) {
-	key = strings.TrimSpace(key)
-	if key == "" {
-		return nil, ErrInvalidKey
-	}
-
-	keySplit := strings.SplitN(key, ":", 2)
-	login := keySplit[0]
-	signature := keySplit[1]
-
-	rows, err := s.db.QueryContext(ctx,
-		SELECT+` WHERE login = $1 and signature_key = $2`, login, signature,
-	)
+// Select every field in one snapshot. A failed scan or an interrupted cursor
+// must not look like a shorter (or empty) list of available peers.
+func (s *dbStore) queryPeers(ctx context.Context, clause string, args ...any) ([]model.Peer, error) {
+	params := append([]any{defaultTTL, time.Now().Unix()}, args...)
+	rows, err := s.db.QueryContext(ctx, selectActivePeers+clause, params...)
 	if err != nil {
-		return nil, fmt.Errorf("query peers by key: %w", err)
+		return nil, fmt.Errorf("query peers: %w", err)
 	}
 	defer rows.Close()
-
-	var out []model.Peer
+	out := []model.Peer{}
 	for rows.Next() {
-		var peer model.Peer
-		var lastSeenUnix int64
-		var qValid, qInvalid int
-		var peerFlag string
-
-		if err := rows.Scan(
-			&peer.ID, &peer.Login, &peer.EncryptionKey,
-			&peer.SignatureKey, &lastSeenUnix, &peer.TTLSeconds,
-			&peer.QualityScore, &qValid, &qInvalid, &peerFlag, &peer.Fake,
-		); err != nil {
-			return nil, fmt.Errorf("scan peer: %w", err)
-		}
-		peer.PeerFlag = model.PeerFlag(peerFlag)
-
-		peer.LastSeen = time.Unix(lastSeenUnix, 0).UTC()
-		peer.Quality = model.QualityStats{ValidReports: qValid, InvalidReports: qInvalid}
-
-		if s.isExpired(peer, time.Now().UTC()) {
-			continue
+		peer, err := scanPeer(rows)
+		if err != nil {
+			return nil, err
 		}
 		out = append(out, peer)
 	}
-	if out == nil {
-		log.Printf("get by key peer=%s not found", key)
-		return nil, ErrNotFound
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read peers: %w", err)
 	}
 	return out, nil
 }
@@ -234,44 +195,14 @@ func (s *dbStore) GetByKey(ctx context.Context, login, signature string) ([]mode
 	if login == "" || signature == "" {
 		return nil, ErrInvalidKey
 	}
-
-	rows, err := s.db.QueryContext(ctx,
-		SELECT+` WHERE login = $1 and signature_key = $2`, login, signature,
-	)
+	peers, err := s.queryPeers(ctx, ` AND login = $3 AND signature_key = $4`, login, signature)
 	if err != nil {
-		return nil, fmt.Errorf("query peers by key %s: %w", login+":"+signature, err)
+		return nil, err
 	}
-	defer rows.Close()
-
-	var out []model.Peer
-	for rows.Next() {
-		var peer model.Peer
-		var lastSeenUnix int64
-		var qValid, qInvalid int
-		var peerFlag string
-
-		if err := rows.Scan(
-			&peer.ID, &peer.Login, &peer.EncryptionKey,
-			&peer.SignatureKey, &lastSeenUnix, &peer.TTLSeconds,
-			&peer.QualityScore, &qValid, &qInvalid, &peerFlag, &peer.Fake,
-		); err != nil {
-			return nil, fmt.Errorf("scan peer: %w", err)
-		}
-		peer.PeerFlag = model.PeerFlag(peerFlag)
-
-		peer.LastSeen = time.Unix(lastSeenUnix, 0).UTC()
-		peer.Quality = model.QualityStats{ValidReports: qValid, InvalidReports: qInvalid}
-
-		if s.isExpired(peer, time.Now().UTC()) {
-			continue
-		}
-		out = append(out, peer)
-	}
-	if out == nil {
-		log.Printf("get by key peer=%s not found", login+":"+signature)
+	if len(peers) == 0 {
 		return nil, ErrNotFound
 	}
-	return out, nil
+	return peers, nil
 }
 
 func (s *dbStore) Delete(ctx context.Context, id string) error {
@@ -300,28 +231,7 @@ func (s *dbStore) Delete(ctx context.Context, id string) error {
 }
 
 func (s *dbStore) List(ctx context.Context) ([]model.Peer, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM peers WHERE is_fake = 0`)
-	if err != nil {
-		return nil, fmt.Errorf("list peers: %w", err)
-	}
-	defer rows.Close()
-
-	now := time.Now().UTC()
-	var out []model.Peer
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			continue
-		}
-		peer, err := s.getPeerByID(ctx, id)
-		if err == nil && !s.isExpired(peer, now) {
-			out = append(out, peer)
-		}
-	}
-	if out == nil {
-		out = []model.Peer{}
-	}
-	return out, nil
+	return s.queryPeers(ctx, ` AND is_fake = 0`)
 }
 
 func (s *dbStore) Heartbeat(ctx context.Context, id string, ttlSeconds int) (model.Peer, error) {
@@ -347,61 +257,29 @@ func (s *dbStore) Heartbeat(ctx context.Context, id string, ttlSeconds int) (mod
 	return s.getPeerByID(ctx, id)
 }
 
+// Match EffectiveScore, including the sign of a squared negative score.
+// Cast before multiplying: a normal cubic score can exceed PostgreSQL int4.
+// LIMIT applies after the expiry and visibility filters and before transfer.
+const orderByPeerScore = `
+ORDER BY CASE peer_flag
+  WHEN 'very_thick' THEN CAST(quality_score AS NUMERIC) * quality_score * quality_score
+  WHEN 'thick' THEN CAST(quality_score AS NUMERIC) * quality_score *
+       CASE WHEN quality_score < 0 THEN -1 ELSE 1 END
+  ELSE quality_score
+END DESC, id ASC LIMIT $3`
+
 func (s *dbStore) GetBestPeers(ctx context.Context, n int) ([]model.Peer, error) {
 	if n <= 0 {
 		return []model.Peer{}, nil
 	}
-
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, quality_score, peer_flag FROM peers WHERE is_fake = 0`,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("get best peers: %w", err)
-	}
-	defer rows.Close()
-
-	now := time.Now().UTC()
-	type scoredPeer struct {
-		peer  model.Peer
-		score int
-	}
-	var candidates []scoredPeer
-
-	for rows.Next() {
-		var id, flag string
-		var qualityScore int
-		if err := rows.Scan(&id, &qualityScore, &flag); err != nil {
-			continue
-		}
-		peer, err := s.getPeerByID(ctx, id)
-		if err != nil || s.isExpired(peer, now) {
-			continue
-		}
-		peer.PeerFlag = model.PeerFlag(flag)
-		effective := EffectiveScore(peer)
-		candidates = append(candidates, scoredPeer{peer: peer, score: effective})
-	}
-
-	sort.Slice(candidates, func(i, j int) bool {
-		return candidates[i].score > candidates[j].score
-	})
-
-	if n > len(candidates) {
-		n = len(candidates)
-	}
-	out := make([]model.Peer, n)
-	for i := 0; i < n; i++ {
-		out[i] = candidates[i].peer
-	}
-	return out, nil
+	return s.queryPeers(ctx, ` AND is_fake = 0`+orderByPeerScore, n)
 }
 
-func (s *dbStore) isExpired(peer model.Peer, now time.Time) bool {
-	ttl := peer.TTLSeconds
-	if ttl <= 0 {
-		ttl = defaultTTL
+func (s *dbStore) GetBestThickPeers(ctx context.Context, n int) ([]model.Peer, error) {
+	if n <= 0 {
+		return []model.Peer{}, nil
 	}
-	return now.Sub(peer.LastSeen) > time.Duration(ttl)*time.Second
+	return s.queryPeers(ctx, ` AND is_fake = 0 AND peer_flag IN ('thick', 'very_thick')`+orderByPeerScore, n)
 }
 
 func (s *dbStore) SetPeerScore(id string, score int) error {
@@ -434,45 +312,4 @@ func verifyPeerSignature(peer model.Peer, signatureB64 string, message []byte) e
 		return err
 	}
 	return nil
-}
-
-func (s *dbStore) GetBestThickPeers(ctx context.Context, n int) ([]model.Peer, error) {
-	if n <= 0 {
-		return []model.Peer{}, nil
-	}
-
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT id FROM peers WHERE peer_flag IN ('thick', 'very_thick') AND is_fake = 0`,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("get best thick peers: %w", err)
-	}
-	defer rows.Close()
-
-	now := time.Now().UTC()
-	var candidates []model.Peer
-
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			continue
-		}
-		peer, err := s.getPeerByID(ctx, id)
-		if err != nil || s.isExpired(peer, now) {
-			continue
-		}
-		candidates = append(candidates, peer)
-	}
-
-	sort.Slice(candidates, func(i, j int) bool {
-		return EffectiveScore(candidates[i]) > EffectiveScore(candidates[j])
-	})
-
-	if n > len(candidates) {
-		n = len(candidates)
-	}
-	if candidates == nil {
-		return []model.Peer{}, nil
-	}
-	return candidates[:n], nil
 }

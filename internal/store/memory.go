@@ -22,6 +22,8 @@ type MemoryStore struct {
 	reports map[reportKey]struct{}
 }
 
+func (s *MemoryStore) Ready(ctx context.Context) error { return ctx.Err() }
+
 func NewMemory() *MemoryStore {
 	return &MemoryStore{
 		peers:   make(map[string]model.Peer),
@@ -173,6 +175,17 @@ func (s *MemoryStore) Heartbeat(_ context.Context, id string, ttlSeconds int) (m
 	return peer, nil
 }
 
+func topPeers(active []model.Peer, n int) []model.Peer {
+	sort.Slice(active, func(i, j int) bool {
+		a, b := EffectiveScore(active[i]), EffectiveScore(active[j])
+		if a == b {
+			return active[i].ID < active[j].ID
+		}
+		return a > b
+	})
+	return active[:min(n, len(active))]
+}
+
 func (s *MemoryStore) GetBestPeers(_ context.Context, n int) ([]model.Peer, error) {
 	if n <= 0 {
 		return []model.Peer{}, nil
@@ -189,14 +202,7 @@ func (s *MemoryStore) GetBestPeers(_ context.Context, n int) ([]model.Peer, erro
 		}
 	}
 
-	sort.Slice(active, func(i, j int) bool {
-		return EffectiveScore(active[i]) > EffectiveScore(active[j])
-	})
-
-	if n > len(active) {
-		n = len(active)
-	}
-	return active[:n], nil
+	return topPeers(active, n), nil
 }
 
 func (s *MemoryStore) isExpired(peer model.Peer, now time.Time) bool {
@@ -204,7 +210,7 @@ func (s *MemoryStore) isExpired(peer model.Peer, now time.Time) bool {
 	if ttl <= 0 {
 		ttl = defaultTTL
 	}
-	return now.Sub(peer.LastSeen) > time.Duration(ttl)*time.Second
+	return now.Sub(peer.LastSeen) >= time.Duration(ttl)*time.Second
 }
 
 func copyStrings(in []string) []string {
@@ -472,14 +478,7 @@ func (s *MemoryStore) GetBestThickPeers(_ context.Context, n int) ([]model.Peer,
 		}
 	}
 
-	sort.Slice(active, func(i, j int) bool {
-		return EffectiveScore(active[i]) > EffectiveScore(active[j])
-	})
-
-	if n > len(active) {
-		n = len(active)
-	}
-	return active[:n], nil
+	return topPeers(active, n), nil
 }
 
 func (s *MemoryStore) DeleteExpiredChunks(_ context.Context) (int64, error) {
