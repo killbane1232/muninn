@@ -119,10 +119,10 @@ func (s *dbStore) SetChunkHashes(ctx context.Context, fileID string, entries []m
 		ON CONFLICT (file_id, chunk_index, holder_peer_id, expected_hash, sender_id, recipient_id)
 		DO UPDATE SET created_at = excluded.created_at, updated_at = excluded.updated_at,
 		              ttl = excluded.ttl, persist = excluded.persist
-		WHERE ((chunks.persist = 0 OR chunks.ttl > 0) AND chunks.created_at + chunks.ttl <= excluded.created_at)
-		   OR ($10 = 1 AND chunks.persist = 1 AND excluded.persist = 1 AND chunks.ttl > 0
-		       AND chunks.ttl <> excluded.ttl AND (excluded.ttl = 0 OR
-		           excluded.created_at + excluded.ttl > chunks.created_at + chunks.ttl))`)
+		WHERE chunks.created_at + chunks.ttl <= excluded.created_at
+		   OR ($10 = 1 AND chunks.persist = 1 AND excluded.persist = 1
+		       AND chunks.ttl <> excluded.ttl
+		       AND excluded.created_at + excluded.ttl > chunks.created_at + chunks.ttl)`)
 	if err != nil {
 		return fmt.Errorf("prepare placement: %w", err)
 	}
@@ -134,7 +134,7 @@ func (s *dbStore) SetChunkHashes(ctx context.Context, fileID string, entries []m
 			err := tx.QueryRowContext(ctx, `
 				SELECT 1 FROM chunks WHERE file_id = $1 AND chunk_index = $2 AND expected_hash = $3
 				AND sender_id = $4 AND recipient_id = $5 AND holder_peer_id = $6 AND persist = 1
-				AND (ttl <= 0 OR created_at + ttl > $7)`,
+				AND created_at + ttl > $7`,
 				e.FileID, e.ChunkIndex, e.Hash, e.SenderID, e.RecipientID, e.PeerID, now).Scan(&exists)
 			if err == sql.ErrNoRows {
 				return ErrNotFound
@@ -160,7 +160,7 @@ func (s *dbStore) SetChunkHashes(ctx context.Context, fileID string, entries []m
 
 const selectChunks = `SELECT file_id, chunk_index, expected_hash, sender_id, recipient_id,
 	holder_peer_id, persist, confirmed, readed, created_at, updated_at, ttl FROM chunks
-	WHERE ((persist = 1 AND ttl <= 0) OR created_at + ttl > $1) AND `
+	WHERE created_at + ttl > $1 AND `
 
 func (s *dbStore) GetChunksByRecipient(ctx context.Context, recipientID string, dateFrom int64) ([]model.ChunkRecord, error) {
 	recipientID = strings.TrimSpace(recipientID)
@@ -210,7 +210,7 @@ func (s *dbStore) ReportChunk(ctx context.Context, sourcePeerID string, req mode
 	var expected string
 	err = tx.QueryRowContext(ctx, `
 		SELECT expected_hash FROM chunks WHERE file_id = $1 AND chunk_index = $2 AND holder_peer_id = $3
-		AND ((persist = 1 AND ttl <= 0) OR created_at + ttl > $4)
+		AND created_at + ttl > $4
 		ORDER BY (expected_hash = $5) DESC, expected_hash LIMIT 1`,
 		k.fileID, k.index, k.reporter, time.Now().Unix(), k.hash).Scan(&expected)
 	if err == sql.ErrNoRows {
@@ -281,7 +281,7 @@ func (s *dbStore) ConfirmChunk(ctx context.Context, req model.ConfirmChunkReques
 	var expectedHash, senderKey string
 	err = s.db.QueryRowContext(ctx,
 		`SELECT expected_hash, sender_id FROM chunks WHERE file_id = $1 AND chunk_index = $2 AND recipient_id = $3
-		    AND ((persist = 1 AND ttl <= 0) OR created_at + ttl > $4)
+		    AND created_at + ttl > $4
 		    ORDER BY (expected_hash = $5) DESC, expected_hash LIMIT 1`, fileID, req.ChunkIndex, recipientKey, time.Now().Unix(), confirmed,
 	).Scan(&expectedHash, &senderKey)
 	if err == sql.ErrNoRows {
@@ -303,7 +303,7 @@ func (s *dbStore) ConfirmChunk(ctx context.Context, req model.ConfirmChunkReques
 		// idempotent after a lost response.
 		result, err := tx.ExecContext(ctx,
 			`UPDATE chunks SET confirmed = 1, updated_at = $1 WHERE file_id = $2 AND chunk_index = $3 AND recipient_id = $4 AND confirmed = 0
-			    AND ((persist = 1 AND ttl <= 0) OR created_at + ttl > $1) AND expected_hash = $5`,
+			    AND created_at + ttl > $1 AND expected_hash = $5`,
 			time.Now().Unix(), fileID, req.ChunkIndex, recipientKey, confirmed)
 		if err != nil {
 			return model.ConfirmChunkResult{}, fmt.Errorf("update confirmed: %w", err)
@@ -361,7 +361,7 @@ func (s *dbStore) ReadChunk(ctx context.Context, req model.ReadChunkRequest) (mo
 
 	result, err := s.db.ExecContext(ctx,
 		`UPDATE chunks SET readed = 1, updated_at = $1 WHERE file_id = $2 AND recipient_id = $3
-		    AND ((persist = 1 AND ttl <= 0) OR created_at + ttl > $1)`,
+		    AND created_at + ttl > $1`,
 		time.Now().Unix(), fileID, recipientKey)
 	if err != nil {
 		return model.ReadChunkResult{}, fmt.Errorf("update readed: %w", err)
@@ -382,7 +382,7 @@ func (s *dbStore) DeleteExpiredChunks(ctx context.Context) (int64, error) {
 	}
 	defer tx.Rollback()
 	result, err := tx.ExecContext(ctx, `DELETE FROM chunks
-		WHERE (persist = 0 OR ttl > 0) AND created_at + ttl <= $1`, time.Now().Unix())
+		WHERE created_at + ttl <= $1`, time.Now().Unix())
 	if err != nil {
 		return 0, fmt.Errorf("delete expired chunks: %w", err)
 	}

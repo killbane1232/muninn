@@ -12,7 +12,10 @@ import (
 	"github.com/killbane1232/muninn/internal/sign"
 )
 
-const defaultChunkTTL = 86400
+const (
+	defaultChunkTTL     = 24 * 60 * 60
+	defaultFileChunkTTL = 365 * 24 * 60 * 60
+)
 
 type chunkRegistrantKey struct{}
 
@@ -72,7 +75,7 @@ func prepareChunks(ctx context.Context, st Store, fileID string, entries []model
 		if rec.TTL <= 0 {
 			rec.TTL = defaultChunkTTL
 			if rec.Persist {
-				rec.TTL = 0
+				rec.TTL = defaultFileChunkTTL
 			}
 		}
 
@@ -108,7 +111,7 @@ func prepareChunks(ctx context.Context, st Store, fileID string, entries []model
 }
 
 func liveChunk(r *model.ChunkRecord, now int64) bool {
-	return r.Persist && r.TTL <= 0 || r.CreatedAt+int64(r.TTL) > now
+	return r.CreatedAt+int64(r.TTL) > now
 }
 
 type reportKey struct {

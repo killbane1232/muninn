@@ -168,7 +168,43 @@ func TestChunkTTLWithoutCleanupAndReceipts(t *testing.T) {
 	})
 }
 
-func TestChunkHolderRenewalAndPermanentCopy(t *testing.T) {
+func TestFileChunkTTLDefaultsAndExpiry(t *testing.T) {
+	chunkStores(t, func(t *testing.T, st Store) {
+		ctx := t.Context()
+		sender, priv := chunkPeer(t, st, "sender")
+		const file = "file"
+		const year = 31_536_000
+		var batch []model.RegisterChunkBatchEntry
+		for i, ttl := range []int{0, -1, 21, year + 300} {
+			e := signedEntry(sender, priv, file, i)
+			e.TTL = ttl
+			batch = append(batch, e)
+		}
+		if err := st.SetChunkHashes(ctx, file, batch); err != nil {
+			t.Fatal(err)
+		}
+		want := []int{year, year, 21, year + 300}
+		for _, row := range recordsFor(t, st, file, len(want)) {
+			if row.TTL != want[row.ChunkIndex] {
+				t.Fatalf("unexpected TTL for chunk %d: %d", row.ChunkIndex, row.TTL)
+			}
+			deadline := row.CreatedAt + int64(row.TTL)
+			if !liveChunk(&row, deadline-1) || liveChunk(&row, deadline) {
+				t.Fatalf("wrong expiration boundary: %+v", row)
+			}
+		}
+		setCreatedAt(t, st, file, time.Now().Unix()-year)
+		if r := recordsFor(t, st, file, 1)[0]; r.ChunkIndex != 3 {
+			t.Fatalf("lost longer lease or returned an expired chunk: %+v", r)
+		}
+		if n, err := st.DeleteExpiredChunks(ctx); err != nil || n != 3 {
+			t.Fatalf("file purge: count %d err %v", n, err)
+		}
+		recordsFor(t, st, file, 1)
+	})
+}
+
+func TestChunkHolderRenewal(t *testing.T) {
 	chunkStores(t, func(t *testing.T, st Store) {
 		ctx := t.Context()
 		sender, priv := chunkPeer(t, st, "sender")
@@ -208,23 +244,24 @@ func TestChunkHolderRenewalAndPermanentCopy(t *testing.T) {
 		if r := recordsFor(t, st, file, 1)[0]; r.TTL != 240 || r.CreatedAt <= before {
 			t.Fatalf("failed to renew or shortened lease: %+v", r)
 		}
-		setCreatedAt(t, st, file, time.Now().Unix()-240)
+		item.TTL = 0
+		write(holder, item)
+		if r := recordsFor(t, st, file, 1)[0]; r.TTL != 31_536_000 {
+			t.Fatalf("renewal without TTL did not receive a finite year: %+v", r)
+		}
+		setCreatedAt(t, st, file, before)
+		item.TTL = -1
+		write(holder, item)
+		if r := recordsFor(t, st, file, 1)[0]; r.CreatedAt != before || r.TTL != 31_536_000 {
+			t.Fatalf("equivalent renewal changed the deadline: %+v", r)
+		}
+		setCreatedAt(t, st, file, time.Now().Unix()-31_536_000)
 		recordsFor(t, st, file, 0)
 		if err := st.SetChunkHashes(holder, file, []model.RegisterChunkBatchEntry{item}); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("revived expired copy while sender offline: %v", err)
 		}
-		sender, priv = chunkPeer(t, st, "another")
-		permanent := signedEntry(sender, priv, "permanent", 0)
-		permanent.TTL = -1
-		if err := st.SetChunkHashes(ctx, "permanent", []model.RegisterChunkBatchEntry{permanent}); err != nil {
-			t.Fatal(err)
-		}
-		setCreatedAt(t, st, "permanent", 1)
 		if n, err := st.DeleteExpiredChunks(ctx); err != nil || n != 1 {
 			t.Fatalf("file purge: count %d err %v", n, err)
-		}
-		if got := recordsFor(t, st, "permanent", 1)[0].TTL; got != 0 {
-			t.Fatalf("permanent ttl: %d", got)
 		}
 	})
 }
@@ -303,7 +340,7 @@ func TestChunkPlacementMigration(t *testing.T) {
 			if _, err := st.db.Exec(`
 				DROP INDEX chunks_placement;
 				DROP INDEX chunks_recipient_updates;
-				DELETE FROM schema_version WHERE id = '011';
+				DELETE FROM schema_version WHERE id IN ('011', '012');
 				INSERT INTO chunks (file_id, chunk_index, expected_hash, holder_peer_id, persist, confirmed, readed, created_at, updated_at, ttl)
 				VALUES ('legacy', 0, 'ab1234567890cdef', 'first', 1, 1, 0, 100, 120, 100),
 				       ('legacy', 0, 'ab1234567890cdef', 'first', 1, 0, 1, 110, 150, 50),
@@ -329,7 +366,7 @@ func TestChunkPlacementMigration(t *testing.T) {
 			}
 			if err := st.db.QueryRow(`SELECT count(*) FROM chunks
 				WHERE (holder_peer_id = 'first' AND confirmed = 1 AND readed = 1 AND created_at + ttl = 200 AND updated_at = 150)
-				   OR (holder_peer_id = 'other' AND persist = 1 AND ttl = 0)`).Scan(&count); err != nil || count != 2 {
+				   OR (holder_peer_id = 'other' AND persist = 1 AND ttl = 31536000 AND updated_at = 110)`).Scan(&count); err != nil || count != 2 {
 				t.Fatalf("lost lease or receipts: %d matching rows, %v", count, err)
 			}
 			if err := st.db.QueryRow("SELECT count(*) FROM chunks").Scan(&count); err != nil || count != 2 {
