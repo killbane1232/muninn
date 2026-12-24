@@ -32,13 +32,29 @@ jobs:
           submodules: true
       - uses: dtolnay/rust-toolchain@stable
       - run: make package
+      - name: Verify the packaged executable and sample configuration
+        run: |
+          work=$(mktemp -d)
+          tar -xzf dist/*.tar.gz -C "$work"
+          cd "$work"
+          test -x muninn-rns && test -r rns/server.conf
+          ldd ./muninn-rns
+          MUNINN_RNS_CONFIG=rns/server.conf ./muninn-rns >/dev/null 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in {1..30}; do
+            kill -0 "$pid"
+            if [[ -s rns/muninn.identity ]] && (echo >/dev/tcp/127.0.0.1/4242) 2>/dev/null; then exit 0; fi
+            sleep 1
+          done
+          exit 1
       - uses: actions/upload-artifact@v4
         with:
           name: rns-${{ matrix.runner }}
           path: dist/*.tar.gz
           if-no-files-found: error
   release:
-    needs: package
+    needs: [package, container]
     if: startsWith(github.ref, 'refs/tags/rns-v')
     runs-on: ubuntu-latest
     permissions:
@@ -65,35 +81,9 @@ jobs:
               --title "Reticulum Rust $GITHUB_REF_NAME"
           fi
   container:
-    needs: package
+    needs: test
     if: startsWith(github.ref, 'refs/tags/rns-v')
-    runs-on: ubuntu-latest
+    uses: ./.github/workflows/image.yml
     permissions:
       contents: read
       packages: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: true
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/metadata-action@v5
-        id: meta
-        with:
-          images: ghcr.io/${{ github.repository }}-rns
-          flavor: latest=false
-          tags: |
-            type=ref,event=tag
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: Dockerfile
-          push: true
-          platforms: linux/amd64,linux/arm64
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}

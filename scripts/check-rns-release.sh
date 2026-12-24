@@ -6,5 +6,5 @@ grep -Fxq "version = \"$version\"" Cargo.toml
 if [ "$#" -gt 0 ]; then
   test "$1" = "rns-v$version"
   test "$(git rev-parse "$1^{commit}")" = "$(git rev-parse HEAD)"
-  git merge-base --is-ancestor HEAD origin/rust
+  git merge-base --is-ancestor HEAD origin/main
 fi
