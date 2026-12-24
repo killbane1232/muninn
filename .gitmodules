@@ -1,0 +1,4 @@
+[submodule "third_party/huginn-messenger"]
+	path = third_party/huginn-messenger
+	url = https://github.com/killbane1232/huginn-messenger.git
+	branch = rust
