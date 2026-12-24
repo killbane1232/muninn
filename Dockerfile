@@ -1,13 +1,17 @@
-FROM golang:1.27.4-bookworm AS build
+FROM rust:1-bookworm AS build
 WORKDIR /src
-COPY go.mod go.sum ./
-COPY third_party/reticulum-go ./third_party/reticulum-go
-RUN go mod download
-COPY . .
-RUN mkdir /out && CGO_ENABLED=0 go build -trimpath -o /out/muninn-rns .
+COPY Cargo.toml Cargo.lock ./
+COPY src src
+COPY internal/store/migrations internal/store/migrations
+COPY third_party/huginn-messenger/crates/wire third_party/huginn-messenger/crates/wire
+COPY third_party/huginn-messenger/crates/rns third_party/huginn-messenger/crates/rns
+RUN cargo build --release --locked
+
 FROM debian:bookworm-slim AS runtime
-RUN useradd --uid 10001 --create-home rns && mkdir -p /data/rns && chown -R rns:rns /data
-COPY --from=build /out/muninn-rns /usr/local/bin/muninn-rns
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --uid 10001 --create-home rns && mkdir -p /data/rns && chown -R rns:rns /data
+COPY --from=build /src/target/release/muninn-rns /usr/local/bin/muninn-rns
 USER rns
 WORKDIR /data
 VOLUME ["/data"]
