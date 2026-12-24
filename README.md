@@ -52,7 +52,9 @@ docker compose -f docker-compose.rns.yml up --build
 БД и создания ключей. Для контейнера смонтируйте файл в `/data/rns/config`.
 Обе конфигурации Compose уже монтируют пример сервера.
 
-Драйвер `internal` использует SQLite в памяти процесса. Для файла SQLite допустим путь или `file:путь`, например `file:var/muninn.db?mode=rwc&_pragma=busy_timeout(5000)&_journal=WAL`. Поддерживаются опции `mode`, `cache`, `immutable`, `vfs`, `_txlock`, таймаут блокировки, режим журнала и `foreign_keys`. Укажите PostgreSQL URL вида `postgres://user:password@host:5432/muninn` для драйвера `postgres`.
+Драйвер `internal` использует SQLite в памяти процесса. Для файла SQLite допустим путь или `file:путь`, например `file:var/muninn.db?mode=rwc&_pragma=busy_timeout(5000)&_journal=WAL&_pragma=synchronous(NORMAL)`. Поддерживаются опции `mode`, `cache`, `immutable`, `vfs`, `_txlock`, таймаут блокировки, режим журнала, `foreign_keys` и `synchronous` (`OFF`, `NORMAL`, `FULL`, `EXTRA` или 0–3).
+
+Для PostgreSQL подходят URL и строки вида `host=db port=5432 dbname=muninn user=muninn sslmode=verify-full sslrootcert='/certs/root ca.pem'`. В формате `ключ=значение` поддерживается один сервер, а также `hostaddr`, `password`, `application_name`, `options`, `sslcert` и `sslkey`. Используйте одинарные кавычки для значений с пробелами. Неизвестные параметры, повторы и `sslmode=allow` останавливают запуск. При `sslmode=require` с указанным `sslrootcert` проверяется сертификат сервера по цепочке доверия.
 
 ### Обновление существующего узла
 

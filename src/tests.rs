@@ -406,15 +406,24 @@ async fn sqlite_lifecycle() -> Result<()> {
 #[tokio::test]
 #[ignore = "uses an isolated schema in MUNINN_TEST_POSTGRES_DSN"]
 async fn postgres_lifecycle() -> Result<()> {
-    let mut url = url::Url::parse(&env::var("MUNINN_TEST_POSTGRES_DSN")?)?;
+    let dsn = env::var("MUNINN_TEST_POSTGRES_DSN")?;
+    ensure!(!dsn.trim().is_empty(), "missing PostgreSQL test DSN");
+    let mut url = url::Url::parse(&database::connection_url(&dsn)?)?;
     let admin = sqlx::PgPool::connect(url.as_str()).await?;
     let schema = format!("muninn_{}", uuid::Uuid::new_v4().simple());
     query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&admin)
         .await?;
-    url.query_pairs_mut()
-        .append_pair("options", &format!("-c search_path={schema}"));
-    let db = Store::open("postgres", url.as_str()).await?;
+    let scoped = if dsn.trim_start().starts_with("postgres://")
+        || dsn.trim_start().starts_with("postgresql://")
+    {
+        url.query_pairs_mut()
+            .append_pair("options", &format!("-c search_path={schema}"));
+        url.to_string()
+    } else {
+        format!("{dsn} options='-c search_path={schema}'")
+    };
+    let db = Store::open("postgres", &scoped).await?;
     let row = query("SELECT current_schema()::TEXT")
         .fetch_one(&db.db)
         .await?;

@@ -5,6 +5,9 @@ use sha2::{Digest, Sha256};
 use sqlx::{any::AnyPoolOptions, Any, AnyPool, AssertSqlSafe, Transaction};
 use std::time::Duration;
 
+mod postgres;
+pub(crate) use postgres::connection_url;
+
 #[derive(Clone)]
 pub struct Store {
     pub db: AnyPool,
@@ -36,6 +39,7 @@ struct SQLite {
     foreign_keys: &'static str,
     in_memory: bool,
     journal: &'static str,
+    synchronous: Option<&'static str>,
     begin: &'static str,
 }
 impl SQLite {
@@ -54,20 +58,24 @@ impl SQLite {
         };
         let mut timeout = 5000;
         let mut journal = "PRAGMA journal_mode=WAL";
+        let mut synchronous = None;
         let mut begin = "BEGIN IMMEDIATE";
         let mut mode = false;
         let mut foreign_keys = "PRAGMA foreign_keys=ON";
         let mut in_memory = file == ":memory:";
         for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
             let (key, value) = if k == "_pragma" {
-                v.trim()
-                    .trim_end_matches(')')
-                    .split_once(['(', '='])
-                    .context("invalid SQLite pragma")?
+                let pragma = v.trim();
+                if let Some((key, arg)) = pragma.split_once('(') {
+                    (key, arg.strip_suffix(')').context("invalid SQLite pragma")?)
+                } else {
+                    pragma.split_once('=').context("invalid SQLite pragma")?
+                }
             } else {
                 (k.as_ref(), v.as_ref())
             };
-            match key.to_ascii_lowercase().as_str() {
+            let value = value.trim();
+            match key.trim().to_ascii_lowercase().as_str() {
                 "mode" | "cache" | "immutable" | "vfs" => {
                     mode |= key == "mode";
                     in_memory |= key == "mode" && value == "memory";
@@ -81,6 +89,15 @@ impl SQLite {
                     }
                 }
                 "_timeout" | "_busy_timeout" | "busy_timeout" => timeout = value.parse()?,
+                "_sync" | "_synchronous" | "synchronous" => {
+                    synchronous = Some(match value.to_ascii_lowercase().as_str() {
+                        "0" | "off" => "PRAGMA synchronous=OFF",
+                        "1" | "normal" => "PRAGMA synchronous=NORMAL",
+                        "2" | "full" => "PRAGMA synchronous=FULL",
+                        "3" | "extra" => "PRAGMA synchronous=EXTRA",
+                        _ => bail!("unsupported SQLite synchronous mode"),
+                    });
+                }
                 "_journal" | "_journal_mode" | "journal_mode" => {
                     journal = match value.to_ascii_lowercase().as_str() {
                         "wal" => "PRAGMA journal_mode=WAL",
@@ -109,6 +126,7 @@ impl SQLite {
             url: url.to_string(),
             timeout,
             journal,
+            synchronous,
             begin,
             foreign_keys,
             in_memory,
@@ -123,16 +141,8 @@ impl Store {
         let postgres = driver == "postgres";
         let (db, begin) = match driver {
             "postgres" => {
-                let url = if dsn.is_empty() {
-                    "postgres://localhost:5432/muninn?sslmode=disable"
-                } else {
-                    dsn
-                };
-                ensure!(
-                    url.starts_with("postgres://") || url.starts_with("postgresql://"),
-                    "expected PostgreSQL connection URL"
-                );
-                (builder.max_connections(8).connect(url).await?, "BEGIN")
+                let url = connection_url(dsn)?;
+                (builder.max_connections(8).connect(&url).await?, "BEGIN")
             }
             "sqlite" | "internal" => {
                 let options = SQLite::parse(match (driver, dsn) {
@@ -141,6 +151,7 @@ impl Store {
                     (_, path) => path,
                 })?;
                 let journal = options.journal;
+                let synchronous = options.synchronous;
                 let ms = options.timeout;
                 let foreign_keys = options.foreign_keys;
                 // Keep one permanent connection for memory databases. File-backed WAL
@@ -162,6 +173,9 @@ impl Store {
                                 .execute(&mut *conn)
                                 .await?;
                             sqlx::query(journal).execute(&mut *conn).await?;
+                            if let Some(sql) = synchronous {
+                                sqlx::query(sql).execute(&mut *conn).await?;
+                            }
                             sqlx::query(foreign_keys).execute(&mut *conn).await?;
                             Ok(())
                         })
@@ -270,6 +284,41 @@ impl Store {
 mod tests {
     use super::*;
     use sqlx::Row;
+
+    #[tokio::test]
+    async fn applies_synchronous_to_each_sqlite_connection() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        for (index, (arg, expected)) in [
+            ("_pragma=synchronous(NORMAL)", 1),
+            ("_pragma=synchronous%3DFULL", 2),
+            ("_synchronous=3", 3),
+            ("_sync=off", 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("file:{}/test{index}.db?{arg}", dir.path().display());
+            let st = Store::open("sqlite", &name).await?;
+            let mut first = st.db.acquire().await?;
+            let mut second = st.db.acquire().await?;
+            for connection in [&mut first, &mut second] {
+                let row = sqlx::query("PRAGMA synchronous")
+                    .fetch_one(&mut **connection)
+                    .await?;
+                assert_eq!(row.try_get::<i32, _>(0)?, expected);
+            }
+        }
+        for option in [
+            "_pragma=synchronous(UNKNOWN)",
+            "_pragma=synchronous(NORMAL",
+            "_pragma=synchronous(NORMAL)%3BDROP%20TABLE%20chunks",
+            "_sync=1%3BSELECT%201",
+        ] {
+            assert!(SQLite::parse(&format!("file:x?{option}")).is_err());
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn migrates_old_rows_once() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
